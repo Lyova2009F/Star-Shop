@@ -1,0 +1,6 @@
+{
+  "name": "Звёзды Маркет",
+  "description": "Сервис покупки Telegram Stars с поэтапной оплатой переводом, историей заказов и панелью администратора.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
