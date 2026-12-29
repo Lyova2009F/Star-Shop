@@ -5,7 +5,7 @@ const CLIENT_ID_KEY = 'stars_market_client_id_v1';
 export function getOrCreateClientId(): string {
   try {
     const existing = window.localStorage.getItem(CLIENT_ID_KEY);
-    if (existing && existing.length >= 12) {
+    if (existing && existing.length >= 12 && !existing.startsWith('tg:')) {
       return existing;
     }
     const created =
@@ -17,6 +17,58 @@ export function getOrCreateClientId(): string {
   } catch {
     return `cl-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
   }
+}
+
+interface TelegramWebAppLike {
+  initData?: string;
+  ready?: () => void;
+  expand?: () => void;
+  openTelegramLink?: (url: string) => void;
+}
+
+function getTelegramWebApp(): TelegramWebAppLike | null {
+  try {
+    const w = window as unknown as { Telegram?: { WebApp?: TelegramWebAppLike } };
+    return w.Telegram?.WebApp || null;
+  } catch {
+    return null;
+  }
+}
+
+export function notifyTelegramReady(): void {
+  const tg = getTelegramWebApp();
+  if (!tg) return;
+  try {
+    tg.ready?.();
+    tg.expand?.();
+  } catch {
+    // ignore outside Telegram
+  }
+}
+
+export function getTelegramInitData(): string {
+  const tg = getTelegramWebApp();
+  return typeof tg?.initData === 'string' ? tg.initData.trim() : '';
+}
+
+export function getBuyerAuthHeaders(): Record<string, string> {
+  const initData = getTelegramInitData();
+  if (!initData) return {};
+  return { 'X-Telegram-Init-Data': initData };
+}
+
+export function openTelegramSupport(username: string): boolean {
+  const url = getTelegramLink(username);
+  const tg = getTelegramWebApp();
+  if (tg?.openTelegramLink) {
+    try {
+      tg.openTelegramLink(url);
+      return true;
+    } catch {
+      // fall through to anchor default
+    }
+  }
+  return false;
 }
 
 export function formatRub(amount: number): string {

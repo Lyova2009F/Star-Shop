@@ -23,7 +23,7 @@ export function AnimatedStar({ size = 'sm', onClick }: AnimatedStarProps) {
     <button
       type="button"
       onClick={handleTap}
-      aria-label="Star Shop"
+      aria-label="StarWish"
       className={`group relative ${containerClass} flex items-center justify-center cursor-pointer focus-visible:outline-none select-none shrink-0`}
     >
       {/* Subtle warm halo */}

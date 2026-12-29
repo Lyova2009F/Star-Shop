@@ -40,8 +40,8 @@ const ALLOWED_STATUSES: ReadonlySet<OrderStatus> = new Set([
 ]);
 
 const DEFAULT_SETTINGS: StoreSettings = {
-  storeName: 'Star Shop',
-  supportUsername: '@Go05_ww',
+  storeName: 'StarWish',
+  supportUsername: '@devstar17',
   pricePerStarRub: 1.75,
   minCustomStars: 50,
   maxCustomStars: 25000,
@@ -55,11 +55,11 @@ const DEFAULT_SETTINGS: StoreSettings = {
     { id: 'pkg-5000', stars: 5000, customPriceRub: 7750, label: 'Максимальный', active: true },
   ],
   paymentDetails: {
-    bankName: 'Т-Банк (Тинькофф)',
-    cardNumber: '2200 7007 0000 0000',
-    sbpPhone: '+7 (900) 000-00-00',
-    recipientName: 'Иван И.',
-    transferNoteHint: 'В комментарии к переводу укажите только номер заказа.',
+    bankName: 'Альфа-Банк / Т-Банк (Тинькофф)',
+    cardNumber: '2200 1539 3227 3593',
+    sbpPhone: '+7 917 432-92-82',
+    recipientName: 'Динар Ш.',
+    transferNoteHint: '',
     orderTtlMinutes: 30,
   },
 };
@@ -413,7 +413,7 @@ async function configureTelegramMenuButton(token: string): Promise<void> {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        commands: [{ command: 'start', description: 'Открыть Star Shop' }],
+        commands: [{ command: 'start', description: 'Открыть StarWish' }],
       }),
     });
   } catch {
@@ -439,9 +439,25 @@ async function configureTelegramMenuButton(token: string): Promise<void> {
   }
 }
 
+function isPrivateAiStudioUrl(url: string | null): boolean {
+  if (!url) return false;
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return /^ais-(dev|pre)-/.test(host) && host.endsWith('.run.app');
+  } catch {
+    return false;
+  }
+}
+
 function startTelegramBotPolling(): void {
   const token = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
   if (!token) return;
+
+  const appUrl = getSafeAppUrl();
+  if (isPrivateAiStudioUrl(appUrl)) {
+    console.log('Telegram bot polling skipped in private preview environment.');
+    return;
+  }
 
   void configureTelegramMenuButton(token);
 
@@ -548,16 +564,79 @@ function sanitizePackage(pkg: unknown, index: number): StarPackage | null {
   };
 }
 
+function verifyTelegramInitData(initData: string): string | null {
+  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  if (!botToken || !initData || initData.length > 4096) return null;
+
+  try {
+    const params = new URLSearchParams(initData);
+    const receivedHash = params.get('hash');
+    if (!receivedHash || !/^[a-f0-9]{64}$/i.test(receivedHash)) return null;
+
+    const entries: string[] = [];
+    params.forEach((value, key) => {
+      if (key !== 'hash') {
+        entries.push(`${key}=${value}`);
+      }
+    });
+    entries.sort();
+    const dataCheckString = entries.join('\n');
+
+    const secretKey = crypto
+      .createHmac('sha256', 'WebAppData')
+      .update(botToken)
+      .digest();
+    const computedHash = crypto
+      .createHmac('sha256', secretKey)
+      .update(dataCheckString)
+      .digest('hex');
+
+    const a = Buffer.from(computedHash, 'hex');
+    const b = Buffer.from(receivedHash, 'hex');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return null;
+    }
+
+    const authDate = Number(params.get('auth_date') || '0');
+    const maxAgeSec = 7 * 24 * 60 * 60;
+    if (!Number.isFinite(authDate) || authDate <= 0 || Date.now() / 1000 - authDate > maxAgeSec) {
+      return null;
+    }
+
+    const userRaw = params.get('user');
+    if (!userRaw) return null;
+    const user = JSON.parse(userRaw) as { id?: number | string };
+    const idStr = String(user?.id ?? '').trim();
+    if (!/^\d{4,20}$/.test(idStr)) return null;
+    return `tg:${idStr}`;
+  } catch {
+    return null;
+  }
+}
+
+function resolveBuyerOwnerKey(req: Request, rawClientId: string): string | null {
+  const initDataHeader = req.headers['x-telegram-init-data'];
+  if (typeof initDataHeader === 'string' && initDataHeader.trim().length > 0) {
+    // If Telegram Mini App sent initData, require valid verification (never fall back to shared device clientId)
+    return verifyTelegramInitData(initDataHeader.trim());
+  }
+  const cleanClientId = rawClientId.trim();
+  // Reserve "tg:" prefix exclusively for cryptographically verified Telegram Mini App users
+  if (cleanClientId.startsWith('tg:')) return null;
+  if (cleanClientId.length < 8 || cleanClientId.length > 100) return null;
+  return cleanClientId;
+}
+
 function sanitizeOrderForClient(order: OrderRecord) {
   return {
     id: order.id,
     orderCode: order.orderCode,
-    clientId: order.clientId,
+    clientId: '',
     stars: order.stars,
     pricePerStarRub: order.pricePerStarRub,
     totalRub: order.totalRub,
     telegramUsername: order.telegramUsername,
-    buyerComment: order.buyerComment,
+    buyerComment: '',
     status: order.status,
     adminNote: order.adminNote,
     createdAt: order.createdAt,
@@ -584,27 +663,21 @@ async function startServer() {
     });
   });
 
-  // Buyer orders for last 30 days
+  // Buyer orders for last 30 days — strictly isolated per buyer (no cross-user search)
   app.get('/api/orders/mine', (req, res) => {
-    const clientId = typeof req.query.clientId === 'string' ? req.query.clientId.trim() : '';
-    const query = typeof req.query.query === 'string' ? req.query.query.trim() : '';
+    const rawClientId = typeof req.query.clientId === 'string' ? req.query.clientId : '';
+    const ownerKey = resolveBuyerOwnerKey(req, rawClientId);
+    if (!ownerKey) {
+      res.json({ orders: [] });
+      return;
+    }
+
     const cutoff = Date.now() - THIRTY_DAYS_MS;
     const store = readStore();
 
-    const normalizedQuery = query.toLowerCase();
-    const cleanUserQuery = normalizeTelegramUsername(query)?.toLowerCase() || '';
-
     const matched = store.orders
+      .filter((order) => order.clientId === ownerKey)
       .filter((order) => new Date(order.createdAt).getTime() >= cutoff)
-      .filter((order) => {
-        if (normalizedQuery) {
-          const matchesCode = order.orderCode.toLowerCase() === normalizedQuery;
-          const matchesUsername =
-            cleanUserQuery.length > 0 && order.telegramUsername.toLowerCase() === cleanUserQuery;
-          return matchesCode || matchesUsername;
-        }
-        return clientId.length >= 8 && order.clientId === clientId;
-      })
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
       .map(sanitizeOrderForClient);
 
@@ -622,11 +695,11 @@ async function startServer() {
     const body = req.body as Record<string, unknown>;
     const rawStars = Math.round(Number(body.stars));
     const rawUsername = typeof body.telegramUsername === 'string' ? body.telegramUsername : '';
-    const clientId = typeof body.clientId === 'string' ? body.clientId.trim() : '';
-    const buyerComment =
-      typeof body.buyerComment === 'string' ? body.buyerComment.trim().slice(0, 240) : '';
+    const rawClientId = typeof body.clientId === 'string' ? body.clientId : '';
+    const ownerKey = resolveBuyerOwnerKey(req, rawClientId);
+    const buyerComment = '';
 
-    if (clientId.length < 8 || clientId.length > 100) {
+    if (!ownerKey) {
       res.status(400).json({ error: 'Некорректный идентификатор сессии покупателя.' });
       return;
     }
@@ -661,7 +734,7 @@ async function startServer() {
     const newOrder: OrderRecord = {
       id: crypto.randomUUID(),
       orderCode: generateOrderCode(store.orders),
-      clientId,
+      clientId: ownerKey,
       stars: rawStars,
       pricePerStarRub: effectiveRate,
       totalRub,
@@ -687,7 +760,8 @@ async function startServer() {
   app.post('/api/orders/:id/mark-paid', async (req, res) => {
     const orderId = String(req.params.id || '');
     const body = req.body as Record<string, unknown>;
-    const clientId = typeof body.clientId === 'string' ? body.clientId.trim() : '';
+    const rawClientId = typeof body.clientId === 'string' ? body.clientId : '';
+    const ownerKey = resolveBuyerOwnerKey(req, rawClientId);
 
     const store = readStore();
     const order = store.orders.find((o) => o.id === orderId);
@@ -695,7 +769,7 @@ async function startServer() {
       res.status(404).json({ error: 'Заказ не найден.' });
       return;
     }
-    if (!clientId || order.clientId !== clientId) {
+    if (!ownerKey || order.clientId !== ownerKey) {
       res.status(403).json({ error: 'Нет доступа к этому заказу.' });
       return;
     }
@@ -707,9 +781,6 @@ async function startServer() {
       order.status = 'paid_review';
       order.paidReportedAt = new Date().toISOString();
       order.updatedAt = new Date().toISOString();
-      if (typeof body.buyerComment === 'string' && body.buyerComment.trim().length > 0) {
-        order.buyerComment = body.buyerComment.trim().slice(0, 240);
-      }
       writeStore(store);
 
       if (isTelegramBotConfigured()) {
@@ -718,11 +789,8 @@ async function startServer() {
           `Звёзд: <b>${order.stars.toLocaleString('ru-RU')}</b>`,
           `Сумма: <b>${order.totalRub.toLocaleString('ru-RU')} ₽</b>`,
           `Получатель: <b>${escapeHtml(order.telegramUsername)}</b>`,
-          order.buyerComment ? `Комментарий: ${escapeHtml(order.buyerComment)}` : '',
           `Проверьте поступление и подтвердите заказ в админ-панели.`,
-        ]
-          .filter(Boolean)
-          .join('\n');
+        ].join('\n');
         const notifyResult = await sendTelegramNotification(msg);
         if (notifyResult.ok) {
           const latest = readStore();
@@ -959,7 +1027,7 @@ async function startServer() {
       return;
     }
     const result = await sendTelegramNotification(
-      '<b>Тестовое уведомление</b>\nБот подключён к Star Shop.'
+      '<b>Тестовое уведомление</b>\nБот подключён к StarWish.'
     );
     if (!result.ok) {
       res.status(502).json({ error: result.error || 'Не удалось отправить сообщение.' });

@@ -11,7 +11,6 @@ import {
   Copy,
   CreditCard,
   ExternalLink,
-  MessageCircle,
   Phone,
   Star,
   User,
@@ -24,9 +23,11 @@ import {
   formatCountdown,
   formatNumber,
   formatRub,
+  getBuyerAuthHeaders,
   getTelegramLink,
   isValidTelegramUsername,
   normalizeTelegramInput,
+  openTelegramSupport,
 } from '../lib/format.ts';
 
 interface BuyFlowViewProps {
@@ -80,9 +81,6 @@ export function BuyFlowView({
   const [usernameInput, setUsernameInput] = useState<string>(
     resumeOrder?.telegramUsername ?? ''
   );
-  const [buyerComment, setBuyerComment] = useState<string>(
-    resumeOrder?.buyerComment ?? ''
-  );
   const [currentOrder, setCurrentOrder] = useState<OrderRecord | null>(resumeOrder);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -95,7 +93,6 @@ export function BuyFlowView({
       setCurrentOrder(resumeOrder);
       setSelectedStars(resumeOrder.stars);
       setUsernameInput(resumeOrder.telegramUsername);
-      setBuyerComment(resumeOrder.buyerComment);
       setStep(resumeOrder.status === 'pending_payment' ? 3 : 4);
       setError(null);
     }
@@ -142,11 +139,10 @@ export function BuyFlowView({
     try {
       const response = await fetch('/api/orders', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...getBuyerAuthHeaders() },
         body: JSON.stringify({
           stars: effectiveStars,
           telegramUsername: normalizedUsername,
-          buyerComment: buyerComment.trim(),
           clientId,
         }),
       });
@@ -173,10 +169,9 @@ export function BuyFlowView({
     try {
       const response = await fetch(`/api/orders/${currentOrder.id}/mark-paid`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...getBuyerAuthHeaders() },
         body: JSON.stringify({
           clientId,
-          buyerComment: buyerComment.trim(),
         }),
       });
       const data = await response.json();
@@ -384,21 +379,6 @@ export function BuyFlowView({
             )}
           </div>
 
-          <div className="space-y-2">
-            <label htmlFor="buyer-comment" className="text-sm font-medium text-slate-200">
-              Комментарий <span className="text-slate-400 font-normal">(необязательно)</span>
-            </label>
-            <input
-              id="buyer-comment"
-              type="text"
-              maxLength={240}
-              value={buyerComment}
-              onChange={(e) => setBuyerComment(e.target.value)}
-              placeholder="Имя отправителя / банк"
-              className="w-full h-11 px-4 rounded-xl bg-black/30 border border-white/12 focus:border-amber-300/60 focus:outline-none text-sm text-white"
-            />
-          </div>
-
           <button
             type="button"
             disabled={submitting}
@@ -475,9 +455,20 @@ export function BuyFlowView({
               <CopyRow
                 icon={<Building2 className="w-4 h-4 text-slate-400" />}
                 label="Банк"
-                value={paymentDetails.bankName || '—'}
+                value={
+                  payMethodTab === 'card'
+                    ? 'Альфа-Банк'
+                    : paymentDetails.bankName || 'Альфа-Банк / Т-Банк (Тинькофф)'
+                }
                 copied={copiedField === 'bank'}
-                onCopy={() => handleCopy('bank', paymentDetails.bankName)}
+                onCopy={() =>
+                  handleCopy(
+                    'bank',
+                    payMethodTab === 'card'
+                      ? 'Альфа-Банк'
+                      : paymentDetails.bankName || 'Альфа-Банк / Т-Банк (Тинькофф)'
+                  )
+                }
               />
               {payMethodTab === 'card' ? (
                 <CopyRow
@@ -506,15 +497,6 @@ export function BuyFlowView({
                 value={paymentDetails.recipientName || '—'}
                 copied={copiedField === 'recipient'}
                 onCopy={() => handleCopy('recipient', paymentDetails.recipientName)}
-              />
-              <CopyRow
-                icon={<MessageCircle className="w-4 h-4 text-slate-400" />}
-                label="Комментарий"
-                value={currentOrder.orderCode}
-                mono
-                highlight
-                copied={copiedField === 'code'}
-                onCopy={() => handleCopy('code', currentOrder.orderCode)}
               />
             </div>
 
@@ -584,6 +566,11 @@ export function BuyFlowView({
                 href={getTelegramLink(settings.supportUsername)}
                 target="_blank"
                 rel="noreferrer"
+                onClick={(e) => {
+                  if (openTelegramSupport(settings.supportUsername)) {
+                    e.preventDefault();
+                  }
+                }}
                 className="inline-flex items-center gap-1 hover:text-white transition-colors"
               >
                 <span>Поддержка</span>

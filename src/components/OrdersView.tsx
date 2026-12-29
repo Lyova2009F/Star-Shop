@@ -5,13 +5,12 @@ import {
   CheckCircle2,
   Clock,
   RefreshCw,
-  Search,
   Star,
   XCircle,
 } from 'lucide-react';
 import type { OrderRecord, OrderStatus } from '../../shared/types.ts';
 import { ORDER_STATUS_META } from '../../shared/types.ts';
-import { formatDateTime, formatNumber, formatRub } from '../lib/format.ts';
+import { formatDateTime, formatNumber, formatRub, getBuyerAuthHeaders } from '../lib/format.ts';
 
 interface OrdersViewProps {
   clientId: string;
@@ -37,20 +36,16 @@ export function OrdersView({
   onResumePayment,
   onGoBuy,
 }: OrdersViewProps) {
-  const [searchInput, setSearchInput] = useState('');
-  const [activeQuery, setActiveQuery] = useState('');
   const [loading, setLoading] = useState(false);
 
-  const fetchOrders = async (query: string, silent = false) => {
+  const fetchOrders = async (silent = false) => {
     if (!silent) setLoading(true);
     try {
       const params = new URLSearchParams();
-      if (query.trim()) {
-        params.set('query', query.trim());
-      } else {
-        params.set('clientId', clientId);
-      }
-      const res = await fetch(`/api/orders/mine?${params.toString()}`);
+      params.set('clientId', clientId);
+      const res = await fetch(`/api/orders/mine?${params.toString()}`, {
+        headers: getBuyerAuthHeaders(),
+      });
       if (!res.ok) return;
       const data = await res.json();
       if (Array.isArray(data.orders)) {
@@ -62,15 +57,10 @@ export function OrdersView({
   };
 
   useEffect(() => {
-    fetchOrders(activeQuery);
-    const interval = window.setInterval(() => fetchOrders(activeQuery, true), 15000);
+    fetchOrders();
+    const interval = window.setInterval(() => fetchOrders(true), 15000);
     return () => window.clearInterval(interval);
-  }, [activeQuery, clientId]);
-
-  const handleSearch = (e: React.FormEvent) => {
-    e.preventDefault();
-    setActiveQuery(searchInput.trim());
-  };
+  }, [clientId]);
 
   return (
     <div className="max-w-2xl w-full mx-auto px-4 sm:px-6 py-4 sm:py-6 space-y-5 animate-soft-fade-up">
@@ -88,7 +78,7 @@ export function OrdersView({
 
         <button
           type="button"
-          onClick={() => fetchOrders(activeQuery)}
+          onClick={() => fetchOrders()}
           disabled={loading}
           aria-label="Обновить"
           className="h-9 w-9 rounded-full bg-white/[0.06] hover:bg-white/[0.11] border border-white/10 text-slate-200 inline-flex items-center justify-center cursor-pointer"
@@ -97,40 +87,19 @@ export function OrdersView({
         </button>
       </div>
 
-      <form onSubmit={handleSearch} className="flex gap-2">
-        <div className="relative flex-1">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-            placeholder="ST-123456 или @username"
-            className="w-full h-11 pl-10 pr-4 rounded-full bg-[#1A2133]/75 backdrop-blur-xl border border-white/10 focus:border-amber-300/60 focus:outline-none text-sm text-white"
-          />
-        </div>
-        <button
-          type="submit"
-          className="h-11 px-5 rounded-full bg-white/10 hover:bg-white/16 border border-white/10 text-white text-sm font-medium cursor-pointer whitespace-nowrap"
-        >
-          Найти
-        </button>
-      </form>
-
       {orders.length === 0 ? (
         <div className="rounded-2xl bg-[#1A2133]/75 backdrop-blur-xl border border-white/10 p-10 text-center space-y-4">
           <div className="w-12 h-12 mx-auto rounded-full bg-white/[0.06] border border-white/10 flex items-center justify-center text-slate-400">
             <Clock className="w-5 h-5" />
           </div>
-          <p className="text-sm text-slate-300">
-            {activeQuery ? 'Ничего не найдено' : 'Заказов за 30 дней нет'}
-          </p>
+          <p className="text-sm text-slate-300">Заказов за 30 дней нет</p>
           <button
             type="button"
-            onClick={activeQuery ? () => { setSearchInput(''); setActiveQuery(''); } : onGoBuy}
+            onClick={onGoBuy}
             className="h-11 px-6 rounded-full bg-[#E5B94C] hover:bg-[#ECC766] text-slate-950 text-sm font-bold inline-flex items-center gap-2 cursor-pointer"
           >
-            <span>{activeQuery ? 'Мои заказы' : 'К ценам'}</span>
-            {!activeQuery && <ArrowRight className="w-4 h-4" />}
+            <span>К ценам</span>
+            <ArrowRight className="w-4 h-4" />
           </button>
         </div>
       ) : (

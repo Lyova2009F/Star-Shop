@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { OrderRecord, PublicStoreConfig, StoreSettings } from '../shared/types.ts';
-import { getOrCreateClientId } from './lib/format.ts';
+import { getBuyerAuthHeaders, getOrCreateClientId, notifyTelegramReady } from './lib/format.ts';
 import { AdminView } from './components/AdminView.tsx';
 import { BuyFlowView } from './components/BuyFlowView.tsx';
 import { CosmicBackdrop } from './components/CosmicBackdrop.tsx';
@@ -12,8 +12,8 @@ import { StarMark } from './components/StarMark.tsx';
 import { SupportView } from './components/SupportView.tsx';
 
 const FALLBACK_SETTINGS: StoreSettings = {
-  storeName: 'Star Shop',
-  supportUsername: '@Go05_ww',
+  storeName: 'StarWish',
+  supportUsername: '@devstar17',
   pricePerStarRub: 1.75,
   minCustomStars: 50,
   maxCustomStars: 25000,
@@ -27,11 +27,11 @@ const FALLBACK_SETTINGS: StoreSettings = {
     { id: 'pkg-5000', stars: 5000, customPriceRub: 7750, label: 'Максимальный', active: true },
   ],
   paymentDetails: {
-    bankName: 'Т-Банк (Тинькофф)',
-    cardNumber: '2200 7007 0000 0000',
-    sbpPhone: '+7 (900) 000-00-00',
-    recipientName: 'Иван И.',
-    transferNoteHint: 'В комментарии к переводу укажите только номер заказа.',
+    bankName: 'Альфа-Банк / Т-Банк (Тинькофф)',
+    cardNumber: '2200 1539 3227 3593',
+    sbpPhone: '+7 917 432-92-82',
+    recipientName: 'Динар Ш.',
+    transferNoteHint: '',
     orderTtlMinutes: 30,
   },
 };
@@ -45,7 +45,7 @@ export default function App() {
   const [initialStars, setInitialStars] = useState<number | null>(null);
   const [resumeOrder, setResumeOrder] = useState<OrderRecord | null>(null);
 
-  // Secret 3-tap trigger on top "Star Shop" title to open admin panel
+  // Secret 3-tap trigger on top "StarWish" title to open admin panel
   const tapCountRef = useRef(0);
   const tapResetTimerRef = useRef<number | null>(null);
 
@@ -87,7 +87,9 @@ export default function App() {
 
   const loadMyOrders = async () => {
     try {
-      const res = await fetch(`/api/orders/mine?clientId=${encodeURIComponent(clientId)}`);
+      const res = await fetch(`/api/orders/mine?clientId=${encodeURIComponent(clientId)}`, {
+        headers: getBuyerAuthHeaders(),
+      });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.orders)) {
@@ -100,6 +102,7 @@ export default function App() {
   };
 
   useEffect(() => {
+    notifyTelegramReady();
     loadConfig();
     loadMyOrders();
     return () => {
@@ -145,7 +148,7 @@ export default function App() {
 
       {showSplash && <SplashScreen onComplete={handleSplashComplete} />}
 
-      {/* Minimal Top Bar — NO Admin button; triple-tap "Star Shop" to open Admin */}
+      {/* Minimal Top Bar — NO Admin button; triple-tap "StarWish" to open Admin */}
       <header className="relative z-20 h-14 shrink-0 px-4 sm:px-6 flex items-center justify-center">
         <button
           type="button"
