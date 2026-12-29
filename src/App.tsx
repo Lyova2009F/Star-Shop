@@ -30,7 +30,7 @@ const FALLBACK_SETTINGS: StoreSettings = {
     bankName: 'Альфа-Банк / Т-Банк (Тинькофф)',
     cardNumber: '2200 1539 3227 3593',
     sbpPhone: '+7 917 432-92-82',
-    recipientName: 'Динар Ш.',
+    recipientName: '',
     transferNoteHint: '',
     orderTtlMinutes: 30,
   },

@@ -58,7 +58,7 @@ const DEFAULT_SETTINGS: StoreSettings = {
     bankName: 'Альфа-Банк / Т-Банк (Тинькофф)',
     cardNumber: '2200 1539 3227 3593',
     sbpPhone: '+7 917 432-92-82',
-    recipientName: 'Динар Ш.',
+    recipientName: '',
     transferNoteHint: '',
     orderTtlMinutes: 30,
   },
@@ -653,6 +653,11 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '100kb' }));
+
+  // Ultra-lightweight health check for uptime pingers (2 bytes body)
+  app.get('/api/health', (_req, res) => {
+    res.type('text/plain').send('ok');
+  });
 
   // Public store config
   app.get('/api/config', (_req, res) => {

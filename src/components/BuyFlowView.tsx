@@ -491,13 +491,6 @@ export function BuyFlowView({
                   onCopy={() => handleCopy('sbp', paymentDetails.sbpPhone)}
                 />
               )}
-              <CopyRow
-                icon={<User className="w-4 h-4 text-slate-400" />}
-                label="Получатель"
-                value={paymentDetails.recipientName || '—'}
-                copied={copiedField === 'recipient'}
-                onCopy={() => handleCopy('recipient', paymentDetails.recipientName)}
-              />
             </div>
 
             {/* Huge "Оплатил" button + tiny understated "Помощь" link below */}

@@ -851,22 +851,6 @@ export function AdminView({ onBack, onSettingsUpdated }: AdminViewProps) {
                 className="dark-input"
               />
             </DarkField>
-            <DarkField label="Получатель">
-              <input
-                type="text"
-                value={settingsDraft.paymentDetails.recipientName}
-                onChange={(e) =>
-                  setSettingsDraft({
-                    ...settingsDraft,
-                    paymentDetails: {
-                      ...settingsDraft.paymentDetails,
-                      recipientName: e.target.value,
-                    },
-                  })
-                }
-                className="dark-input"
-              />
-            </DarkField>
             <DarkField label="Карта">
               <input
                 type="text"
