@@ -22,27 +22,11 @@ service cloud.firestore {
     function isSignedIn() {
       return request.auth != null;
     }
-    function isVerifiedEmail() {
-      return isSignedIn() && request.auth.token.email_verified == true;
-    }
-    function isBootstrappedSuperAdmin() {
-      return isVerifiedEmail() && request.auth.token.email == 'l.zoroglyan@gmail.com';
-    }
     function isSuperAdmin() {
-      return (isSignedIn() && request.auth.token.role == 'superadmin') ||
-        isBootstrappedSuperAdmin() || (
-          isVerifiedEmail() &&
-          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
-          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'superadmin'
-        );
+      return isSignedIn() && request.auth.token.role == 'superadmin';
     }
     function isAdmin() {
-      return isSuperAdmin() ||
-        (isSignedIn() && request.auth.token.role == 'admin') || (
-          isVerifiedEmail() &&
-          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
-          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'admin'
-        );
+      return isSignedIn() && request.auth.token.role in ['superadmin', 'admin'];
     }
 
     // --- Validation Blueprints ---
@@ -58,9 +42,17 @@ service cloud.firestore {
         pd.orderTtlMinutes is int && pd.orderTtlMinutes >= 5 && pd.orderTtlMinutes <= 180;
     }
 
+    function isValidReviewsUrl(data) {
+      return !('reviewsUrl' in data) || (
+        data.reviewsUrl is string &&
+        data.reviewsUrl.size() <= 300 &&
+        (data.reviewsUrl == '' || data.reviewsUrl.matches('^https?://.*'))
+      );
+    }
+
     function isValidStoreSettings(data) {
       return data.keys().hasAll(['storeName', 'supportUsername', 'pricePerStarRub', 'minCustomStars', 'maxCustomStars', 'packages', 'paymentDetails', 'updatedAt']) &&
-        data.keys().hasOnly(['storeName', 'supportUsername', 'pricePerStarRub', 'minCustomStars', 'maxCustomStars', 'packages', 'paymentDetails', 'updatedAt']) &&
+        data.keys().hasOnly(['storeName', 'supportUsername', 'pricePerStarRub', 'minCustomStars', 'maxCustomStars', 'packages', 'paymentDetails', 'reviewsUrl', 'updatedAt']) &&
         data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 48 &&
         data.supportUsername is string && data.supportUsername.size() >= 6 && data.supportUsername.size() <= 33 &&
         data.supportUsername.matches('^@[a-zA-Z0-9_]{5,32}$') &&
@@ -70,15 +62,26 @@ service cloud.firestore {
         data.packages is list && data.packages.size() >= 1 && data.packages.size() <= 20 &&
         data.packages[0] is map &&
         isValidPaymentDetails(data.paymentDetails) &&
+        isValidReviewsUrl(data) &&
         data.updatedAt == request.time;
     }
 
-    function isValidAdminUser(data) {
-      return data.keys().hasAll(['role', 'email', 'createdAt']) &&
-        data.keys().hasOnly(['role', 'email', 'createdAt']) &&
-        data.role in ['superadmin', 'admin'] &&
-        data.email is string && data.email.size() >= 3 && data.email.size() <= 120 &&
-        data.createdAt is timestamp;
+    function isValidReview(data) {
+      return data.keys().hasAll(['author', 'rating', 'text', 'createdAt']) &&
+        data.keys().hasOnly(['author', 'rating', 'text', 'createdAt']) &&
+        data.author is string && data.author.size() <= 48 &&
+        data.rating is int && data.rating >= 1 && data.rating <= 5 &&
+        data.text is string && data.text.size() >= 3 && data.text.size() <= 800 &&
+        data.createdAt == request.time;
+    }
+
+    function isValidTelegramAdmin(data, tgId) {
+      return tgId.matches('^[0-9]{4,20}$') &&
+        data.keys().hasAll(['tgId', 'label', 'createdAt']) &&
+        data.keys().hasOnly(['tgId', 'label', 'createdAt']) &&
+        data.tgId == tgId &&
+        data.label is string && data.label.size() <= 48 &&
+        data.createdAt == request.time;
     }
 
     function isValidOrderStatus(status) {
@@ -108,22 +111,29 @@ service cloud.firestore {
     match /settings/{settingId} {
       allow get: if settingId == 'store';
       allow list: if false;
-      allow create: if settingId == 'store' && isSuperAdmin() && isValidStoreSettings(incoming());
-      allow update: if settingId == 'store' && isValidStoreSettings(incoming()) && (
-        isSuperAdmin() ||
-        (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['pricePerStarRub', 'minCustomStars', 'maxCustomStars', 'packages', 'updatedAt']))
-      );
+      allow create: if settingId == 'store' && isAdmin() && isValidStoreSettings(incoming());
+      allow update: if settingId == 'store' && isAdmin() && isValidStoreSettings(incoming());
       allow delete: if false;
     }
 
-    // --- Admin RBAC Collection ---
+    // --- Buyer Reviews Inbox (submit publicly, read/delete by admins only) ---
+    match /reviews/{reviewId} {
+      allow create: if isValidId(reviewId) && isValidReview(incoming());
+      allow get, list, delete: if isAdmin();
+      allow update: if false;
+    }
+
+    // --- Dynamic Telegram admin allowlist (managed by main boss only) ---
+    match /telegramAdmins/{tgId} {
+      allow get, list: if isSuperAdmin();
+      allow create: if isSuperAdmin() && isValidTelegramAdmin(incoming(), tgId);
+      allow delete: if isSuperAdmin() && tgId != '6159277464';
+      allow update: if false;
+    }
+
+    // --- Legacy admins collection locked (roles come from signed Telegram tokens) ---
     match /admins/{uid} {
-      allow get: if isValidId(uid) && isSignedIn() && (request.auth.uid == uid || isSuperAdmin());
-      allow list: if isSuperAdmin();
-      allow create: if isValidId(uid) && isSuperAdmin() && isValidAdminUser(incoming()) && incoming().createdAt == request.time;
-      allow update: if isValidId(uid) && isSuperAdmin() && isValidAdminUser(incoming()) && incoming().createdAt == existing().createdAt &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['role', 'email']);
-      allow delete: if isValidId(uid) && isSuperAdmin();
+      allow read, write: if false;
     }
 
     // --- Buyer capability isolation (buyers parent docs cannot be listed) ---

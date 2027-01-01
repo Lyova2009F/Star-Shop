@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { OrderRecord, StoreSettings } from '../shared/types.ts';
 import { notifyTelegramReady } from './lib/format.ts';
-import { testConnection } from './lib/firebase.ts';
 import {
   DEFAULT_STORE_SETTINGS,
   getOrCreateBuyerOwnerId,
@@ -14,6 +13,7 @@ import { CosmicBackdrop } from './components/CosmicBackdrop.tsx';
 import { HomeView, type AppView } from './components/HomeView.tsx';
 import { InfoView } from './components/InfoView.tsx';
 import { OrdersView } from './components/OrdersView.tsx';
+import { ReviewsView } from './components/ReviewsView.tsx';
 import { SplashScreen } from './components/SplashScreen.tsx';
 import { StarMark } from './components/StarMark.tsx';
 import { SupportView } from './components/SupportView.tsx';
@@ -56,7 +56,6 @@ export default function App() {
 
   useEffect(() => {
     notifyTelegramReady();
-    void testConnection();
 
     void (async () => {
       const result = await loadPublicSettings();
@@ -174,6 +173,12 @@ export default function App() {
           />
         ) : view === 'support' ? (
           <SupportView
+            settings={settings}
+            onBack={() => handleNavigate('home')}
+            onGoBuy={() => handleNavigate('home')}
+          />
+        ) : view === 'reviews' ? (
+          <ReviewsView
             settings={settings}
             onBack={() => handleNavigate('home')}
             onGoBuy={() => handleNavigate('home')}

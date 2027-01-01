@@ -1,45 +1,21 @@
-import type { User } from 'firebase/auth';
-import {
-  Timestamp,
-  collection,
-  collectionGroup,
-  deleteDoc,
-  doc,
-  getDoc,
-  getDocs,
-  limit,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where,
-  type Unsubscribe,
-} from 'firebase/firestore';
 import type {
   AdminRole,
   OrderRecord,
   OrderStatus,
+  ReviewRecord,
   StarPackage,
   StoreSettings,
 } from '../../shared/types.ts';
-import { calculatePricePreview, isValidTelegramUsername } from './format.ts';
-import { OperationType, db, handleFirestoreError } from './firebase.ts';
+import { isValidTelegramUsername } from './format.ts';
 
 const OWNER_ID_STORAGE_KEY = 'starwish_owner_id_v2';
 const LEGACY_CLIENT_ID_KEY = 'stars_market_client_id_v1';
-const ORDER_HISTORY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+const ADMIN_SESSION_KEY = 'starwish_admin_session_v1';
 
-export const SUPERADMIN_EMAIL = 'l.zoroglyan@gmail.com';
 export const SUPERADMIN_TELEGRAM_ID = '6159277464';
 export const ADMIN_TELEGRAM_IDS = ['1053227539'];
 
-export interface AdminUserRecord {
-  uid: string;
-  email: string;
-  role: AdminRole;
-  createdAt: string;
-}
+const DEFAULT_WORKER_URL = 'https://starwish-bot.l-zoroglyan.workers.dev';
 
 export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   storeName: 'StarWish',
@@ -64,7 +40,22 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
     transferNoteHint: '',
     orderTtlMinutes: 30,
   },
+  reviewsUrl: '',
 };
+
+export interface AdminSession {
+  token: string;
+  role: AdminRole;
+  tgId: string;
+  username?: string;
+  firstName?: string;
+}
+
+export interface TelegramAdminRecord {
+  tgId: string;
+  label: string;
+  createdAt: string;
+}
 
 function generateCapabilityId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -77,13 +68,6 @@ function generateCapabilityId(): string {
 
 function isValidCapabilityFormat(value: string): boolean {
   return value.length >= 24 && value.length <= 100 && /^[a-zA-Z0-9_-]+$/.test(value);
-}
-
-function generateOrderCode(): string {
-  const arr = new Uint32Array(1);
-  crypto.getRandomValues(arr);
-  const num = 100000 + (arr[0] % 900000);
-  return `ST-${num}`;
 }
 
 export function getOrCreateBuyerOwnerId(): string {
@@ -105,8 +89,6 @@ export function getOrCreateBuyerOwnerId(): string {
   }
 }
 
-const DEFAULT_WORKER_URL = 'https://starwish-bot.l-zoroglyan.workers.dev';
-
 export function getWorkerBaseUrl(): string {
   const raw = String(import.meta.env.VITE_CLOUDFLARE_WORKER_URL || DEFAULT_WORKER_URL)
     .trim()
@@ -118,14 +100,66 @@ export function getWorkerBaseUrl(): string {
   return '';
 }
 
-function tsToIso(value: unknown): string {
-  if (value instanceof Timestamp) {
-    return value.toDate().toISOString();
+function getApiUrl(path: string): string {
+  const base = getWorkerBaseUrl();
+  if (!base) {
+    throw new Error('Адрес Cloudflare Worker не настроен');
   }
-  if (typeof value === 'string' && value.length > 0) {
-    return value;
+  return `${base}${path}`;
+}
+
+export function loadSavedAdminSession(): AdminSession | null {
+  try {
+    const raw = window.sessionStorage.getItem(ADMIN_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AdminSession>;
+    if (
+      typeof parsed.token === 'string' &&
+      parsed.token.startsWith('v1.') &&
+      (parsed.role === 'superadmin' || parsed.role === 'admin') &&
+      typeof parsed.tgId === 'string' &&
+      /^\d{4,20}$/.test(parsed.tgId)
+    ) {
+      return {
+        token: parsed.token,
+        role: parsed.role,
+        tgId: parsed.tgId,
+        username: parsed.username,
+        firstName: parsed.firstName,
+      };
+    }
+    return null;
+  } catch {
+    return null;
   }
-  return new Date().toISOString();
+}
+
+export function saveAdminSession(session: AdminSession): void {
+  try {
+    window.sessionStorage.setItem(ADMIN_SESSION_KEY, JSON.stringify(session));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearAdminSession(): void {
+  try {
+    window.sessionStorage.removeItem(ADMIN_SESSION_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function authHeaders(): Record<string, string> {
+  const session = loadSavedAdminSession();
+  return session?.token
+    ? { 'Content-Type': 'application/json', Authorization: `Bearer ${session.token}` }
+    : { 'Content-Type': 'application/json' };
+}
+
+async function readJsonError(res: Response, fallback: string): Promise<Error> {
+  const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  return new Error(typeof payload.error === 'string' && payload.error ? payload.error : fallback);
 }
 
 function mapPackage(raw: unknown, idx: number): StarPackage | null {
@@ -151,120 +185,17 @@ function mapPackage(raw: unknown, idx: number): StarPackage | null {
   };
 }
 
-function mapSettingsDoc(data: Record<string, unknown>): StoreSettings {
-  const pd = (data.paymentDetails || {}) as Record<string, unknown>;
-  const pkgsRaw = Array.isArray(data.packages) ? data.packages : [];
-  const packages = pkgsRaw
-    .map((item, idx) => mapPackage(item, idx))
-    .filter((item): item is StarPackage => item !== null);
-
-  return {
-    storeName:
-      typeof data.storeName === 'string' && data.storeName.trim()
-        ? data.storeName.trim().slice(0, 48)
-        : DEFAULT_STORE_SETTINGS.storeName,
-    supportUsername:
-      typeof data.supportUsername === 'string' && data.supportUsername.trim()
-        ? data.supportUsername.trim().slice(0, 33)
-        : DEFAULT_STORE_SETTINGS.supportUsername,
-    pricePerStarRub:
-      typeof data.pricePerStarRub === 'number' && data.pricePerStarRub >= 0.1
-        ? data.pricePerStarRub
-        : DEFAULT_STORE_SETTINGS.pricePerStarRub,
-    minCustomStars:
-      typeof data.minCustomStars === 'number' && data.minCustomStars >= 10
-        ? Math.round(data.minCustomStars)
-        : DEFAULT_STORE_SETTINGS.minCustomStars,
-    maxCustomStars:
-      typeof data.maxCustomStars === 'number' && data.maxCustomStars >= 10
-        ? Math.round(data.maxCustomStars)
-        : DEFAULT_STORE_SETTINGS.maxCustomStars,
-    packages: packages.length > 0 ? packages : DEFAULT_STORE_SETTINGS.packages,
-    paymentDetails: {
-      bankName:
-        typeof pd.bankName === 'string' && pd.bankName.trim()
-          ? pd.bankName.trim().slice(0, 64)
-          : DEFAULT_STORE_SETTINGS.paymentDetails.bankName,
-      cardNumber:
-        typeof pd.cardNumber === 'string'
-          ? pd.cardNumber.trim().slice(0, 32)
-          : DEFAULT_STORE_SETTINGS.paymentDetails.cardNumber,
-      sbpPhone:
-        typeof pd.sbpPhone === 'string'
-          ? pd.sbpPhone.trim().slice(0, 32)
-          : DEFAULT_STORE_SETTINGS.paymentDetails.sbpPhone,
-      recipientName: '',
-      transferNoteHint: '',
-      orderTtlMinutes:
-        typeof pd.orderTtlMinutes === 'number' && pd.orderTtlMinutes >= 5 && pd.orderTtlMinutes <= 180
-          ? Math.round(pd.orderTtlMinutes)
-          : DEFAULT_STORE_SETTINGS.paymentDetails.orderTtlMinutes,
-    },
-  };
-}
-
-function mapOrderDoc(id: string, data: Record<string, unknown>): OrderRecord {
-  const statusRaw = String(data.status || 'pending_payment');
-  const validStatuses: OrderStatus[] = [
-    'pending_payment',
-    'paid_review',
-    'processing',
-    'completed',
-    'cancelled',
-  ];
-  const status: OrderStatus = validStatuses.includes(statusRaw as OrderStatus)
-    ? (statusRaw as OrderStatus)
-    : 'pending_payment';
-
-  return {
-    id,
-    orderCode: String(data.orderCode || ''),
-    clientId: String(data.ownerId || ''),
-    stars: Math.round(Number(data.stars) || 0),
-    pricePerStarRub: Number(data.pricePerStarRub) || 0,
-    totalRub: Math.round(Number(data.totalRub) || 0),
-    telegramUsername: String(data.telegramUsername || ''),
-    buyerComment: '',
-    status,
-    adminNote: typeof data.adminNote === 'string' ? data.adminNote : '',
-    createdAt: tsToIso(data.createdAt),
-    updatedAt: tsToIso(data.updatedAt),
-    paidReportedAt: data.paidReportedAt ? tsToIso(data.paidReportedAt) : null,
-    expiresAt: tsToIso(data.expiresAt),
-  };
-}
-
-function sortOrdersDesc(orders: OrderRecord[]): OrderRecord[] {
-  return [...orders].sort(
-    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-  );
-}
-
-export async function loadPublicSettings(): Promise<{
-  settings: StoreSettings;
-  exists: boolean;
-}> {
-  const path = 'settings/store';
-  try {
-    const snap = await getDoc(doc(db, 'settings', 'store'));
-    if (!snap.exists()) {
-      return { settings: DEFAULT_STORE_SETTINGS, exists: false };
-    }
-    return {
-      settings: mapSettingsDoc(snap.data() as Record<string, unknown>),
-      exists: true,
-    };
-  } catch (error) {
-    console.warn('Could not load store settings from Firestore:', error);
-    return { settings: DEFAULT_STORE_SETTINGS, exists: false };
-  }
+export function normalizeReviewsUrl(raw: string): string {
+  const trimmed = raw.trim().slice(0, 300);
+  if (!trimmed) return '';
+  if (/^https?:\/\/.+/i.test(trimmed)) return trimmed;
+  if (/^(t\.me|telegram\.me)\/.+/i.test(trimmed)) return `https://${trimmed}`;
+  throw new Error('Ссылка должна начинаться с https:// (или t.me/...)');
 }
 
 export function sanitizeSettingsForSave(input: StoreSettings): StoreSettings {
   const storeName = input.storeName.trim().slice(0, 48);
-  if (!storeName) {
-    throw new Error('Укажите название магазина');
-  }
+  if (!storeName) throw new Error('Укажите название магазина');
   const supportRaw = input.supportUsername.trim().replace(/^@+/, '');
   const supportUsername = `@${supportRaw}`;
   if (!isValidTelegramUsername(supportUsername)) {
@@ -289,11 +220,8 @@ export function sanitizeSettingsForSave(input: StoreSettings): StoreSettings {
     .map((item, idx) => mapPackage(item, idx))
     .filter((item): item is StarPackage => item !== null)
     .slice(0, 20);
-  if (packages.length === 0) {
-    throw new Error('Добавьте хотя бы один пакет');
-  }
+  if (packages.length === 0) throw new Error('Добавьте хотя бы один пакет');
   const ttl = Math.round(Number(input.paymentDetails.orderTtlMinutes) || 30);
-  const clampedTtl = Math.max(5, Math.min(180, ttl));
 
   return {
     storeName,
@@ -308,41 +236,39 @@ export function sanitizeSettingsForSave(input: StoreSettings): StoreSettings {
       sbpPhone: input.paymentDetails.sbpPhone.trim().slice(0, 32),
       recipientName: '',
       transferNoteHint: '',
-      orderTtlMinutes: clampedTtl,
+      orderTtlMinutes: Math.max(5, Math.min(180, ttl)),
     },
+    reviewsUrl: normalizeReviewsUrl(input.reviewsUrl || ''),
   };
 }
 
-export async function saveStoreSettings(
-  next: StoreSettings,
-  role: AdminRole,
-  docExists: boolean
-): Promise<StoreSettings> {
-  const path = 'settings/store';
-  const clean = sanitizeSettingsForSave(next);
-  const ref = doc(db, 'settings', 'store');
+// --- PUBLIC STOREFRONT (Cloudflare Worker + KV) ---
 
+export async function loadPublicSettings(): Promise<{
+  settings: StoreSettings;
+  exists: boolean;
+}> {
   try {
-    if (role === 'superadmin') {
-      await setDoc(ref, {
-        ...clean,
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      if (!docExists) {
-        throw new Error('Настройки магазина ещё не созданы главным админом');
-      }
-      await updateDoc(ref, {
-        pricePerStarRub: clean.pricePerStarRub,
-        minCustomStars: clean.minCustomStars,
-        maxCustomStars: clean.maxCustomStars,
-        packages: clean.packages,
-        updatedAt: serverTimestamp(),
-      });
-    }
-    return clean;
-  } catch (error) {
-    handleFirestoreError(error, docExists ? OperationType.UPDATE : OperationType.CREATE, path);
+    const res = await fetch(getApiUrl('/api/settings'));
+    if (!res.ok) return { settings: DEFAULT_STORE_SETTINGS, exists: false };
+    const data = (await res.json()) as { settings?: StoreSettings; exists?: boolean };
+    if (!data.settings) return { settings: DEFAULT_STORE_SETTINGS, exists: false };
+    return {
+      settings: {
+        ...DEFAULT_STORE_SETTINGS,
+        ...data.settings,
+        paymentDetails: {
+          ...DEFAULT_STORE_SETTINGS.paymentDetails,
+          ...(data.settings.paymentDetails || {}),
+          recipientName: '',
+          transferNoteHint: '',
+        },
+        reviewsUrl: data.settings.reviewsUrl || '',
+      },
+      exists: Boolean(data.exists),
+    };
+  } catch {
+    return { settings: DEFAULT_STORE_SETTINGS, exists: false };
   }
 }
 
@@ -366,187 +292,65 @@ export async function createOrder(
     throw new Error('Укажите корректный @username (5–32 символа: латиница, цифры, _)');
   }
   const safeOwnerId = isValidCapabilityFormat(ownerId) ? ownerId : getOrCreateBuyerOwnerId();
-  const orderId = generateCapabilityId();
-  const orderCode = generateOrderCode();
-  const preview = calculatePricePreview(settings, stars);
-  const totalRub = Math.max(1, Math.round(preview.totalRub));
-  const ttlMinutes = Math.max(5, Math.min(180, Math.round(settings.paymentDetails.orderTtlMinutes || 30)));
-  const now = new Date();
-  const expiresAt = new Date(now.getTime() + ttlMinutes * 60_000).toISOString();
-  const path = `buyers/${safeOwnerId}/orders/${orderId}`;
-
-  try {
-    await setDoc(doc(db, 'buyers', safeOwnerId, 'orders', orderId), {
-      orderCode,
-      ownerId: safeOwnerId,
-      stars,
-      pricePerStarRub: preview.effectiveRate,
-      totalRub,
-      telegramUsername,
-      buyerComment: '',
-      status: 'pending_payment',
-      adminNote: '',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-      paidReportedAt: null,
-      expiresAt,
-    });
-
-    return {
-      id: orderId,
-      orderCode,
-      clientId: safeOwnerId,
-      stars,
-      pricePerStarRub: preview.effectiveRate,
-      totalRub,
-      telegramUsername,
-      buyerComment: '',
-      status: 'pending_payment',
-      adminNote: '',
-      createdAt: now.toISOString(),
-      updatedAt: now.toISOString(),
-      paidReportedAt: null,
-      expiresAt,
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
-  }
-}
-
-async function notifyPaidWorker(ownerId: string, orderId: string): Promise<boolean> {
-  const workerUrl = getWorkerBaseUrl();
-  if (!workerUrl) return false;
-  try {
-    const res = await fetch(`${workerUrl}/notify-paid`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ownerId, orderId }),
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
+  const res = await fetch(getApiUrl('/api/orders'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ownerId: safeOwnerId, stars, telegramUsername }),
+  });
+  if (!res.ok) throw await readJsonError(res, 'Не удалось создать заказ');
+  const data = (await res.json()) as { order: OrderRecord };
+  return data.order;
 }
 
 export async function markOrderPaid(
   ownerId: string,
   currentOrder: OrderRecord
 ): Promise<{ order: OrderRecord; notified: boolean }> {
-  const path = `buyers/${ownerId}/orders/${currentOrder.id}`;
-  try {
-    await updateDoc(doc(db, 'buyers', ownerId, 'orders', currentOrder.id), {
-      status: 'paid_review',
-      paidReportedAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
-
-  const nowIso = new Date().toISOString();
-  const notified = await notifyPaidWorker(ownerId, currentOrder.id);
-
-  return {
-    order: {
-      ...currentOrder,
-      status: 'paid_review',
-      paidReportedAt: nowIso,
-      updatedAt: nowIso,
-      telegramNotified: notified,
-    },
-    notified,
-  };
+  const res = await fetch(getApiUrl('/api/orders/paid'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ownerId, orderId: currentOrder.id }),
+  });
+  if (!res.ok) throw await readJsonError(res, 'Не удалось подтвердить оплату');
+  const data = (await res.json()) as { order: OrderRecord; notified?: boolean };
+  return { order: data.order, notified: Boolean(data.notified) };
 }
 
 export async function loadMyOrders(ownerId: string): Promise<OrderRecord[]> {
   if (!isValidCapabilityFormat(ownerId)) return [];
-  const path = `buyers/${ownerId}/orders`;
-  try {
-    const q = query(
-      collection(db, 'buyers', ownerId, 'orders'),
-      where('ownerId', '==', ownerId),
-      limit(50)
-    );
-    const snap = await getDocs(q);
-    const cutoff = Date.now() - ORDER_HISTORY_DAYS_MS;
-    const rows = snap.docs
-      .map((d) => mapOrderDoc(d.id, d.data() as Record<string, unknown>))
-      .filter((order) => new Date(order.createdAt).getTime() >= cutoff);
-    return sortOrdersDesc(rows);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+  const res = await fetch(getApiUrl(`/api/orders/my?ownerId=${encodeURIComponent(ownerId)}`));
+  if (!res.ok) return [];
+  const data = (await res.json()) as { orders?: OrderRecord[] };
+  return Array.isArray(data.orders) ? data.orders : [];
 }
 
-export function subscribeAdminOrders(
-  onOrders: (orders: OrderRecord[]) => void,
-  onError: (err: Error) => void
-): Unsubscribe {
-  const path = 'collectionGroup(orders)';
-  const q = query(collectionGroup(db, 'orders'), limit(100));
-  return onSnapshot(
-    q,
-    (snap) => {
-      const list = snap.docs.map((d) => mapOrderDoc(d.id, d.data() as Record<string, unknown>));
-      onOrders(sortOrdersDesc(list));
-    },
-    (error) => {
-      try {
-        handleFirestoreError(error, OperationType.LIST, path);
-      } catch (wrapped) {
-        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
-      }
-    }
-  );
+export async function submitReview(
+  authorInput: string,
+  ratingInput: number,
+  textInput: string
+): Promise<ReviewRecord> {
+  const author = authorInput.trim().slice(0, 48);
+  const text = textInput.trim().slice(0, 800);
+  const rating = Math.max(1, Math.min(5, Math.round(Number(ratingInput) || 5)));
+  if (text.length < 3) {
+    throw new Error('Напишите хотя бы пару слов (от 3 символов)');
+  }
+  const res = await fetch(getApiUrl('/api/reviews'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ author, rating, text }),
+  });
+  if (!res.ok) throw await readJsonError(res, 'Не удалось отправить отзыв');
+  const data = (await res.json()) as { review: ReviewRecord };
+  return data.review;
 }
 
-export async function updateAdminOrder(
-  ownerId: string,
-  orderId: string,
-  patch: { status?: OrderStatus; adminNote?: string }
-): Promise<void> {
-  const path = `buyers/${ownerId}/orders/${orderId}`;
-  const payload: Record<string, unknown> = {
-    updatedAt: serverTimestamp(),
-  };
-  if (patch.status !== undefined) {
-    payload.status = patch.status;
-    if (patch.status === 'paid_review') {
-      payload.paidReportedAt = serverTimestamp();
-    }
-  }
-  if (patch.adminNote !== undefined) {
-    payload.adminNote = patch.adminNote.slice(0, 300);
-  }
-  try {
-    await updateDoc(doc(db, 'buyers', ownerId, 'orders', orderId), payload);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
-}
+// --- ADMIN AUTH (Telegram ID only, zero Google, zero Firebase!) ---
 
-export async function deleteAdminOrder(ownerId: string, orderId: string): Promise<void> {
-  const path = `buyers/${ownerId}/orders/${orderId}`;
-  try {
-    await deleteDoc(doc(db, 'buyers', ownerId, 'orders', orderId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
-  }
-}
-
-export interface TelegramAdminAuthResult {
-  token: string;
-  role: AdminRole;
-  uid: string;
-  tgId: string;
-  username?: string;
-  firstName?: string;
-}
-
-export async function requestTelegramAdminToken(
+export async function requestTelegramAdminSession(
   initData: string
 ): Promise<
-  | { ok: true; data: TelegramAdminAuthResult }
+  | { ok: true; data: AdminSession }
   | { ok: false; status: number; error: string; tgId?: string }
 > {
   const workerUrl = getWorkerBaseUrl();
@@ -568,108 +372,148 @@ export async function requestTelegramAdminToken(
         tgId: typeof payload.tgId === 'string' ? payload.tgId : undefined,
       };
     }
-    return {
-      ok: true,
-      data: {
-        token: String(payload.token || ''),
-        role: payload.role === 'superadmin' ? 'superadmin' : 'admin',
-        uid: String(payload.uid || ''),
-        tgId: String(payload.tgId || ''),
-        username: typeof payload.username === 'string' ? payload.username : undefined,
-        firstName: typeof payload.firstName === 'string' ? payload.firstName : undefined,
-      },
+    const session: AdminSession = {
+      token: String(payload.token || ''),
+      role: payload.role === 'superadmin' ? 'superadmin' : 'admin',
+      tgId: String(payload.tgId || ''),
+      username: typeof payload.username === 'string' ? payload.username : undefined,
+      firstName: typeof payload.firstName === 'string' ? payload.firstName : undefined,
     };
+    saveAdminSession(session);
+    return { ok: true, data: session };
   } catch {
     return { ok: false, status: 0, error: 'Нет связи с Cloudflare Worker' };
   }
 }
 
-export async function resolveAdminRole(user: User | null): Promise<AdminRole | null> {
-  if (!user) return null;
+export async function verifyCurrentAdminSession(): Promise<AdminSession | null> {
+  const saved = loadSavedAdminSession();
+  if (!saved) return null;
   try {
-    const idToken = await user.getIdTokenResult();
-    if (idToken.claims.role === 'superadmin' || idToken.claims.role === 'admin') {
-      return idToken.claims.role;
+    const res = await fetch(getApiUrl('/api/admin/me'), { headers: authHeaders() });
+    if (!res.ok) {
+      clearAdminSession();
+      return null;
     }
+    const data = (await res.json()) as { tgId: string; role: AdminRole };
+    const updated: AdminSession = { ...saved, tgId: data.tgId, role: data.role };
+    saveAdminSession(updated);
+    return updated;
   } catch {
-    // fall through to email / collection check
-  }
-  if (user.emailVerified && user.email?.toLowerCase() === SUPERADMIN_EMAIL) {
-    return 'superadmin';
-  }
-  if (!user.emailVerified) return null;
-  const path = `admins/${user.uid}`;
-  try {
-    const snap = await getDoc(doc(db, 'admins', user.uid));
-    if (!snap.exists()) return null;
-    const role = (snap.data() as Record<string, unknown>).role;
-    if (role === 'superadmin' || role === 'admin') {
-      return role;
-    }
-    return null;
-  } catch (error) {
-    console.warn('Could not resolve admin role:', path, error);
-    return null;
+    return saved;
   }
 }
 
-export async function listAdminUsers(): Promise<AdminUserRecord[]> {
-  const path = 'admins';
-  try {
-    const snap = await getDocs(query(collection(db, 'admins'), limit(50)));
-    return snap.docs.map((d) => {
-      const data = d.data() as Record<string, unknown>;
-      return {
-        uid: d.id,
-        email: String(data.email || ''),
-        role: data.role === 'superadmin' ? 'superadmin' : 'admin',
-        createdAt: tsToIso(data.createdAt),
-      };
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
-  }
+// --- ADMIN DATA (Cloudflare Worker + KV) ---
+
+export async function fetchAdminOrders(): Promise<OrderRecord[]> {
+  const res = await fetch(getApiUrl('/api/admin/orders'), { headers: authHeaders() });
+  if (!res.ok) throw await readJsonError(res, 'Нет доступа к списку заказов');
+  const data = (await res.json()) as { orders?: OrderRecord[] };
+  return Array.isArray(data.orders) ? data.orders : [];
 }
 
-export async function upsertAdminUser(
-  uid: string,
-  email: string,
-  role: AdminRole
+export async function updateAdminOrder(
+  _ownerId: string,
+  orderId: string,
+  patch: { status?: OrderStatus; adminNote?: string }
 ): Promise<void> {
-  const cleanUid = uid.trim();
-  const cleanEmail = email.trim().toLowerCase();
-  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanUid)) {
-    throw new Error('Некорректный UID пользователя');
-  }
-  if (cleanEmail.length < 3 || cleanEmail.length > 120 || !cleanEmail.includes('@')) {
-    throw new Error('Укажите корректный email');
-  }
-  const path = `admins/${cleanUid}`;
-  const ref = doc(db, 'admins', cleanUid);
-  try {
-    const existing = await getDoc(ref);
-    if (existing.exists()) {
-      await updateDoc(ref, {
-        role,
-        email: cleanEmail,
-      });
-    } else {
-      await setDoc(ref, {
-        role,
-        email: cleanEmail,
-        createdAt: serverTimestamp(),
-      });
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+  const res = await fetch(getApiUrl(`/api/admin/orders/${encodeURIComponent(orderId)}`), {
+    method: 'PATCH',
+    headers: authHeaders(),
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) throw await readJsonError(res, 'Ошибка обновления заказа');
 }
 
-export async function removeAdminUser(uid: string): Promise<void> {
-  const path = `admins/${uid}`;
-  try {
-    await deleteDoc(doc(db, 'admins', uid));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+export async function deleteAdminOrder(_ownerId: string, orderId: string): Promise<void> {
+  const res = await fetch(getApiUrl(`/api/admin/orders/${encodeURIComponent(orderId)}`), {
+    method: 'DELETE',
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw await readJsonError(res, 'Ошибка удаления заказа');
+}
+
+export async function fetchAdminReviews(): Promise<ReviewRecord[]> {
+  const res = await fetch(getApiUrl('/api/admin/reviews'), { headers: authHeaders() });
+  if (!res.ok) throw await readJsonError(res, 'Нет доступа к отзывам');
+  const data = (await res.json()) as { reviews?: ReviewRecord[] };
+  return Array.isArray(data.reviews) ? data.reviews : [];
+}
+
+export async function deleteAdminReview(reviewId: string): Promise<void> {
+  const res = await fetch(getApiUrl(`/api/admin/reviews/${encodeURIComponent(reviewId)}`), {
+    method: 'DELETE',
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw await readJsonError(res, 'Ошибка удаления отзыва');
+}
+
+export async function saveStoreSettings(
+  next: StoreSettings,
+  _docExists: boolean
+): Promise<StoreSettings> {
+  const clean = sanitizeSettingsForSave(next);
+  const res = await fetch(getApiUrl('/api/admin/settings'), {
+    method: 'PUT',
+    headers: authHeaders(),
+    body: JSON.stringify(clean),
+  });
+  if (!res.ok) throw await readJsonError(res, 'Ошибка сохранения настроек');
+  const data = (await res.json()) as { settings: StoreSettings };
+  return data.settings;
+}
+
+export async function saveReviewsUrl(
+  rawUrl: string,
+  _currentSettings: StoreSettings,
+  _docExists: boolean
+): Promise<string> {
+  const cleanUrl = normalizeReviewsUrl(rawUrl);
+  const res = await fetch(getApiUrl('/api/admin/reviews-url'), {
+    method: 'PATCH',
+    headers: authHeaders(),
+    body: JSON.stringify({ reviewsUrl: cleanUrl }),
+  });
+  if (!res.ok) throw await readJsonError(res, 'Ошибка сохранения ссылки');
+  const data = (await res.json()) as { reviewsUrl: string };
+  return data.reviewsUrl;
+}
+
+// --- BOSS-ONLY DYNAMIC ADMINS ---
+
+export async function fetchTelegramAdmins(): Promise<TelegramAdminRecord[]> {
+  const res = await fetch(getApiUrl('/api/admin/admins'), { headers: authHeaders() });
+  if (!res.ok) throw await readJsonError(res, 'Не удалось загрузить список админов');
+  const data = (await res.json()) as { admins?: TelegramAdminRecord[] };
+  return Array.isArray(data.admins) ? data.admins : [];
+}
+
+export async function addTelegramAdmin(
+  tgIdInput: string,
+  labelInput: string
+): Promise<TelegramAdminRecord[]> {
+  const tgId = tgIdInput.trim();
+  if (!/^\d{4,20}$/.test(tgId)) {
+    throw new Error('Telegram ID должен состоять только из цифр (от 4 до 20)');
   }
+  const res = await fetch(getApiUrl('/api/admin/admins'), {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify({ tgId, label: labelInput.trim().slice(0, 48) }),
+  });
+  if (!res.ok) throw await readJsonError(res, 'Ошибка добавления админа');
+  const data = (await res.json()) as { admins?: TelegramAdminRecord[] };
+  return Array.isArray(data.admins) ? data.admins : [];
+}
+
+export async function removeTelegramAdmin(tgId: string): Promise<TelegramAdminRecord[]> {
+  const cleanId = tgId.trim();
+  const res = await fetch(getApiUrl(`/api/admin/admins/${encodeURIComponent(cleanId)}`), {
+    method: 'DELETE',
+    headers: authHeaders(),
+  });
+  if (!res.ok) throw await readJsonError(res, 'Ошибка удаления админа');
+  const data = (await res.json()) as { admins?: TelegramAdminRecord[] };
+  return Array.isArray(data.admins) ? data.admins : [];
 }

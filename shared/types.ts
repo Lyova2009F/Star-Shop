@@ -33,6 +33,15 @@ export interface StoreSettings {
   maxCustomStars: number;
   packages: StarPackage[];
   paymentDetails: PaymentDetails;
+  reviewsUrl?: string;
+}
+
+export interface ReviewRecord {
+  id: string;
+  author: string;
+  rating: number;
+  text: string;
+  createdAt: string;
 }
 
 export interface OrderRecord {

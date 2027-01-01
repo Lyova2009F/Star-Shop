@@ -10,7 +10,7 @@ import type { StoreSettings } from '../../shared/types.ts';
 import { calculatePricePreview, formatNumber, formatRub } from '../lib/format.ts';
 import { AnimatedStar } from './AnimatedStar.tsx';
 
-export type AppView = 'home' | 'buy' | 'orders' | 'support' | 'info' | 'admin';
+export type AppView = 'home' | 'buy' | 'orders' | 'support' | 'reviews' | 'info' | 'admin';
 
 interface HomeViewProps {
   settings: StoreSettings;
@@ -132,26 +132,33 @@ export function HomeView({
         </div>
       </div>
 
-      {/* Sleek Rounded Bottom Dock: Информация · Мои заказы · Поддержка */}
+      {/* Sleek Rounded Bottom Dock: Информация · Мои заказы · Поддержка · Отзывы */}
       <nav
         aria-label="Нижнее меню"
-        className="shrink-0 rounded-full bg-[#1A2133]/85 backdrop-blur-xl border border-white/12 p-1.5 grid grid-cols-3 gap-1 shadow-[0_14px_34px_-14px_rgba(0,0,0,0.65)] animate-soft-fade-up"
+        className="shrink-0 rounded-full bg-[#1A2133]/85 backdrop-blur-xl border border-white/12 p-1.5 grid grid-cols-4 gap-1 shadow-[0_14px_34px_-14px_rgba(0,0,0,0.65)] animate-soft-fade-up"
         style={{ animationDelay: '0.12s' }}
       >
         <DockPillButton
           icon={<Info className="w-4 h-4 shrink-0" />}
-          label="Информация"
+          label="Инфо"
+          fullLabel="Информация"
           onClick={() => onNavigate('info')}
         />
         <DockPillButton
           icon={<Clock className="w-4 h-4 shrink-0" />}
-          label={ordersCount > 0 ? `Заказы (${ordersCount})` : 'Мои заказы'}
+          label={ordersCount > 0 ? `Заказы (${ordersCount})` : 'Заказы'}
+          fullLabel={ordersCount > 0 ? `Заказы (${ordersCount})` : 'Мои заказы'}
           onClick={() => onNavigate('orders')}
         />
         <DockPillButton
           icon={<MessageCircle className="w-4 h-4 shrink-0" />}
           label="Поддержка"
           onClick={() => onNavigate('support')}
+        />
+        <DockPillButton
+          icon={<Star className="w-4 h-4 shrink-0" />}
+          label="Отзывы"
+          onClick={() => onNavigate('reviews')}
         />
       </nav>
     </div>
@@ -161,21 +168,30 @@ export function HomeView({
 function DockPillButton({
   icon,
   label,
+  fullLabel,
   onClick,
 }: {
   icon: React.ReactNode;
   label: string;
+  fullLabel?: string;
   onClick: () => void;
 }) {
   return (
     <button
       type="button"
       onClick={onClick}
-      className="h-11 px-2 sm:px-3 rounded-full text-slate-200 hover:text-white hover:bg-white/[0.08] active:bg-white/[0.12] transition-colors cursor-pointer flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-2 min-w-0"
+      className="h-11 px-1 sm:px-2.5 rounded-full text-slate-200 hover:text-white hover:bg-white/[0.08] active:bg-white/[0.12] transition-colors cursor-pointer flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 min-w-0"
     >
       <span className="text-amber-200/90">{icon}</span>
-      <span className="text-[11px] sm:text-xs font-medium whitespace-nowrap truncate">
-        {label}
+      <span className="text-[10px] sm:text-xs font-medium whitespace-nowrap truncate">
+        {fullLabel ? (
+          <>
+            <span className="sm:hidden">{label}</span>
+            <span className="hidden sm:inline">{fullLabel}</span>
+          </>
+        ) : (
+          label
+        )}
       </span>
     </button>
   );
