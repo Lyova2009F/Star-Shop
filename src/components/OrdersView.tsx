@@ -10,7 +10,8 @@ import {
 } from 'lucide-react';
 import type { OrderRecord, OrderStatus } from '../../shared/types.ts';
 import { ORDER_STATUS_META } from '../../shared/types.ts';
-import { formatDateTime, formatNumber, formatRub, getBuyerAuthHeaders } from '../lib/format.ts';
+import { formatDateTime, formatNumber, formatRub } from '../lib/format.ts';
+import { loadMyOrders } from '../lib/firestoreStore.ts';
 
 interface OrdersViewProps {
   clientId: string;
@@ -41,25 +42,17 @@ export function OrdersView({
   const fetchOrders = async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const params = new URLSearchParams();
-      params.set('clientId', clientId);
-      const res = await fetch(`/api/orders/mine?${params.toString()}`, {
-        headers: getBuyerAuthHeaders(),
-      });
-      if (!res.ok) return;
-      const data = await res.json();
-      if (Array.isArray(data.orders)) {
-        onOrdersLoaded(data.orders);
-      }
+      const rows = await loadMyOrders(clientId);
+      onOrdersLoaded(rows);
+    } catch {
+      // keep currently displayed orders on transient error
     } finally {
       if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
-    fetchOrders();
-    const interval = window.setInterval(() => fetchOrders(true), 15000);
-    return () => window.clearInterval(interval);
+    void fetchOrders();
   }, [clientId]);
 
   return (

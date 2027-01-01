@@ -1,38 +1,82 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  onAuthStateChanged,
+  signInWithCustomToken,
+  signInWithPopup,
+  signOut,
+  type User,
+} from 'firebase/auth';
+import {
   AlertCircle,
   ArrowLeft,
   Bell,
+  BellOff,
   Check,
   CheckCircle2,
-  Delete,
+  Copy,
   Lock,
   LogOut,
   Plus,
   RefreshCw,
   Save,
-  Send,
+  Shield,
   Star,
   Trash2,
+  UserPlus,
   XCircle,
 } from 'lucide-react';
 import type {
   AdminRole,
-  AdminStatusResponse,
   OrderRecord,
   OrderStatus,
   StarPackage,
   StoreSettings,
 } from '../../shared/types.ts';
 import { ORDER_STATUS_META } from '../../shared/types.ts';
-import { formatDateTime, formatNumber, formatRub } from '../lib/format.ts';
+import {
+  copyToClipboard,
+  formatDateTime,
+  formatNumber,
+  formatRub,
+  getTelegramInitData,
+} from '../lib/format.ts';
+import { auth, googleProvider } from '../lib/firebase.ts';
+import {
+  ADMIN_TELEGRAM_IDS,
+  SUPERADMIN_TELEGRAM_ID,
+  deleteAdminOrder,
+  getWorkerBaseUrl,
+  listAdminUsers,
+  loadPublicSettings,
+  removeAdminUser,
+  requestTelegramAdminToken,
+  resolveAdminRole,
+  saveStoreSettings,
+  subscribeAdminOrders,
+  updateAdminOrder,
+  upsertAdminUser,
+  type AdminUserRecord,
+} from '../lib/firestoreStore.ts';
+import {
+  getNotificationPermission,
+  isPushPrefEnabled,
+  notifyAdminPaidOrder,
+  registerNotificationServiceWorker,
+  requestAdminNotificationPermission,
+  sendTestBannerNotification,
+  setPushPrefEnabled,
+  type NotificationPermissionState,
+} from '../lib/notifications.ts';
+import { PWAInstallButton } from './PWAInstallButton.tsx';
 
 interface AdminViewProps {
+  initialSettings: StoreSettings;
+  initialSettingsExist: boolean;
   onBack: () => void;
   onSettingsUpdated: (settings: StoreSettings) => void;
 }
 
-type AdminTab = 'orders' | 'pricing' | 'payment' | 'telegram';
+type AdminTab = 'orders' | 'pricing' | 'payment' | 'telegram' | 'admins';
 
 const ALL_STATUSES: OrderStatus[] = [
   'pending_payment',
@@ -42,20 +86,29 @@ const ALL_STATUSES: OrderStatus[] = [
   'cancelled',
 ];
 
-const KEYPAD = ['1', '2', '3', '4', '5', '6', '7', '8', '9'];
-
-export function AdminView({ onBack, onSettingsUpdated }: AdminViewProps) {
-  const [token, setToken] = useState<string | null>(null);
-  const [role, setRole] = useState<AdminRole>('admin');
-  const [authStatus, setAuthStatus] = useState<AdminStatusResponse | null>(null);
-  const [code, setCode] = useState('');
+export function AdminView({
+  initialSettings,
+  initialSettingsExist,
+  onBack,
+  onSettingsUpdated,
+}: AdminViewProps) {
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [role, setRole] = useState<AdminRole | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
+  const [copiedUid, setCopiedUid] = useState(false);
 
   const [tab, setTab] = useState<AdminTab>('orders');
   const [orders, setOrders] = useState<OrderRecord[]>([]);
-  const [settingsDraft, setSettingsDraft] = useState<StoreSettings | null>(null);
-  const [telegramConfigured, setTelegramConfigured] = useState(false);
+  const [settingsDraft, setSettingsDraft] = useState<StoreSettings>(initialSettings);
+  const [settingsExist, setSettingsExist] = useState<boolean>(initialSettingsExist);
+
+  const [adminUsers, setAdminUsers] = useState<AdminUserRecord[]>([]);
+  const [newAdminUid, setNewAdminUid] = useState('');
+  const [newAdminEmail, setNewAdminEmail] = useState('');
+  const [newAdminRole, setNewAdminRole] = useState<AdminRole>('admin');
+  const [savingAdmin, setSavingAdmin] = useState(false);
 
   const [statusFilter, setStatusFilter] = useState<OrderStatus | 'all'>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -63,303 +116,351 @@ export function AdminView({ onBack, onSettingsUpdated }: AdminViewProps) {
   const [savingSettings, setSavingSettings] = useState(false);
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
-  const [testingTelegram, setTestingTelegram] = useState(false);
-  const knownOrderIdsRef = useRef<Set<string> | null>(null);
+  const knownPaidIdsRef = useRef<Set<string> | null>(null);
+  const [pushPermission, setPushPermission] = useState<NotificationPermissionState>(() =>
+    getNotificationPermission()
+  );
+  const [pushEnabled, setPushEnabled] = useState<boolean>(() => isPushPrefEnabled());
+  const pushEnabledRef = useRef(pushEnabled);
 
-  const fetchAuthStatus = async () => {
-    try {
-      const res = await fetch('/api/admin/status');
-      if (res.ok) {
-        const data = (await res.json()) as AdminStatusResponse;
-        setAuthStatus(data);
-        setTelegramConfigured(data.telegramConfigured);
+  useEffect(() => {
+    pushEnabledRef.current = pushEnabled;
+  }, [pushEnabled]);
+
+  useEffect(() => {
+    if (getNotificationPermission() === 'granted') {
+      void registerNotificationServiceWorker();
+    }
+  }, []);
+
+  const handleTogglePush = async () => {
+    const currentPerm = getNotificationPermission();
+    setPushPermission(currentPerm);
+    if (currentPerm === 'unsupported') {
+      showNotice('error', 'Браузер не поддерживает пуш-уведомления. Используйте Telegram.');
+      return;
+    }
+    if (currentPerm === 'denied') {
+      showNotice('error', 'Уведомления заблокированы в настройках браузера.');
+      return;
+    }
+    if (currentPerm !== 'granted') {
+      const nextPerm = await requestAdminNotificationPermission();
+      setPushPermission(nextPerm);
+      if (nextPerm === 'granted') {
+        setPushEnabled(true);
+        const sent = await sendTestBannerNotification();
+        showNotice(
+          'success',
+          sent ? 'Пуш-уведомления включены' : 'Разрешение получено (звук включён)'
+        );
+      } else {
+        showNotice('error', 'Доступ к уведомлениям не выдан');
       }
-    } catch {
-      setAuthError('Нет связи с сервером');
+      return;
+    }
+    const next = !pushEnabled;
+    setPushEnabled(next);
+    setPushPrefEnabled(next);
+    if (next) {
+      await registerNotificationServiceWorker();
+      await sendTestBannerNotification();
+      showNotice('success', 'Пуш-уведомления включены');
+    } else {
+      showNotice('success', 'Пуш-уведомления выключены');
     }
   };
 
-  useEffect(() => {
-    fetchAuthStatus();
-  }, []);
+  const workerUrl = getWorkerBaseUrl();
 
   const showNotice = (type: 'success' | 'error', text: string) => {
     setNotice({ type, text });
     window.setTimeout(() => {
       setNotice((prev) => (prev?.text === text ? null : prev));
-    }, 3200);
+    }, 3400);
   };
 
-  const fetchAdminData = async (currentToken: string, silent = false) => {
-    if (!silent) setLoadingData(true);
+  const autoTgAttemptedRef = useRef(false);
+  const [deniedTgId, setDeniedTgId] = useState<string | null>(null);
+  const initData = getTelegramInitData();
+
+  const tryTelegramLogin = async () => {
+    const rawInitData = getTelegramInitData();
+    if (!rawInitData) return;
+    setAuthLoading(true);
+    setAuthError(null);
+    setDeniedTgId(null);
     try {
-      const res = await fetch('/api/admin/orders', {
-        headers: { Authorization: `Bearer ${currentToken}` },
-      });
-      if (res.status === 401) {
-        setToken(null);
-        setAuthError('Сессия истекла');
+      const result = await requestTelegramAdminToken(rawInitData);
+      if (!result.ok) {
+        if (result.status === 403) {
+          setDeniedTgId(result.tgId || null);
+          setAuthError('У этого Telegram-аккаунта нет доступа к админ-панели.');
+        } else if (result.error.includes('FIREBASE_SERVICE_ACCOUNT_JSON')) {
+          setAuthError(
+            'В Cloudflare Worker нужно добавить секрет FIREBASE_SERVICE_ACCOUNT_JSON (ключ сервисного аккаунта из Firebase).'
+          );
+        } else {
+          setAuthError(result.error);
+        }
         return;
       }
-      if (!res.ok) return;
-      const data = await res.json();
-      const fetchedOrders = (data.orders || []) as OrderRecord[];
-
-      if (knownOrderIdsRef.current !== null) {
-        const newOrders = fetchedOrders.filter(
-          (o) => !knownOrderIdsRef.current!.has(o.id)
-        );
-        if (newOrders.length > 0) {
-          showNotice(
-            'success',
-            `Новый заказ ${newOrders[0].orderCode} · ${formatNumber(newOrders[0].stars)} ★`
-          );
-        }
-      }
-      knownOrderIdsRef.current = new Set(fetchedOrders.map((o) => o.id));
-
-      setOrders(fetchedOrders);
-      if (data.role === 'superadmin' || data.role === 'admin') {
-        setRole(data.role);
-        if (data.role !== 'superadmin') {
-          setTab((prev) => (prev === 'payment' || prev === 'telegram' ? 'orders' : prev));
-        }
-      }
-      setTelegramConfigured(Boolean(data.telegramConfigured));
-      if (data.settings) {
-        setSettingsDraft((prev) =>
-          !silent || !prev ? (data.settings as StoreSettings) : prev
-        );
-      }
+      await signInWithCustomToken(auth, result.data.token);
+    } catch {
+      setAuthError('Не удалось подтвердить вход через Telegram');
     } finally {
-      if (!silent) setLoadingData(false);
+      setAuthLoading(false);
+      setAuthReady(true);
     }
   };
 
   useEffect(() => {
-    if (!token) return;
-    knownOrderIdsRef.current = null;
-    fetchAdminData(token, false);
-    const interval = window.setInterval(() => fetchAdminData(token, true), 10000);
-    return () => window.clearInterval(interval);
-  }, [token]);
-
-  const submitPin = async (pinValue: string) => {
-    if (pinValue.length < 4 || authLoading) return;
-    setAuthError(null);
-    setAuthLoading(true);
-    const isBootstrap = authStatus && !authStatus.hasPassword && !authStatus.envLocked;
-    try {
-      const endpoint = isBootstrap ? '/api/admin/bootstrap' : '/api/admin/login';
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: pinValue }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setAuthError(data.error || 'Неверный код');
-        setCode('');
+    const unsub = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+      setAuthError(null);
+      if (!nextUser) {
+        setRole(null);
+        setOrders([]);
+        setAdminUsers([]);
+        knownPaidIdsRef.current = null;
+        if (getTelegramInitData() && !autoTgAttemptedRef.current) {
+          autoTgAttemptedRef.current = true;
+          void tryTelegramLogin();
+          return;
+        }
+        setAuthReady(true);
         return;
       }
-      setToken(data.token);
-      if (data.role === 'superadmin' || data.role === 'admin') {
-        setRole(data.role);
+      void (async () => {
+        const resolved = await resolveAdminRole(nextUser);
+        setRole(resolved);
+        if (resolved !== 'superadmin') {
+          setTab((prev) =>
+            prev === 'payment' || prev === 'telegram' || prev === 'admins' ? 'orders' : prev
+          );
+        }
+        setAuthReady(true);
+      })();
+    });
+    return () => unsub();
+  }, []);
+
+  const refreshSettingsAndAdmins = async (currentRole: AdminRole) => {
+    setLoadingData(true);
+    try {
+      const res = await loadPublicSettings();
+      setSettingsDraft(res.settings);
+      setSettingsExist(res.exists);
+      if (currentRole === 'superadmin') {
+        const list = await listAdminUsers();
+        setAdminUsers(list);
       }
-      setTab('orders');
-      setCode('');
     } catch {
-      setAuthError('Ошибка соединения');
+      showNotice('error', 'Не удалось загрузить настройки');
+    } finally {
+      setLoadingData(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!authReady || !user || !role) return;
+    knownPaidIdsRef.current = null;
+    void refreshSettingsAndAdmins(role);
+
+    const unsubOrders = subscribeAdminOrders(
+      (fetched) => {
+        const paidNow = fetched.filter((o) => o.status === 'paid_review');
+        if (knownPaidIdsRef.current !== null) {
+          const freshPaid = paidNow.filter((o) => !knownPaidIdsRef.current!.has(o.id));
+          if (freshPaid.length > 0) {
+            showNotice(
+              'success',
+              `Оплата подтверждена: ${freshPaid[0].orderCode} · ${formatNumber(freshPaid[0].stars)} ★`
+            );
+            if (pushEnabledRef.current && getNotificationPermission() === 'granted') {
+              void notifyAdminPaidOrder(freshPaid[0]);
+            }
+          }
+        }
+        knownPaidIdsRef.current = new Set(paidNow.map((o) => o.id));
+        setOrders(fetched);
+      },
+      () => {
+        showNotice('error', 'Нет доступа к списку заказов');
+      }
+    );
+
+    return () => unsubOrders();
+  }, [authReady, user, role]);
+
+  const handleGoogleSignIn = async () => {
+    setAuthError(null);
+    setAuthLoading(true);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('popup-closed-by-user')) {
+        setAuthError('Окно входа закрыто');
+      } else if (msg.includes('popup-blocked')) {
+        setAuthError('Браузер заблокировал окно входа. Разрешите всплывающие окна.');
+      } else {
+        setAuthError('Не удалось войти через Google');
+      }
     } finally {
       setAuthLoading(false);
     }
   };
 
-  const handleKeypadDigit = (digit: string) => {
-    if (code.length >= 4 || authLoading) return;
-    setAuthError(null);
-    const next = code + digit;
-    setCode(next);
-    if (next.length === 4) {
-      void submitPin(next);
-    }
-  };
-
-  const handleKeypadBackspace = () => {
-    setCode((prev) => prev.slice(0, -1));
-    setAuthError(null);
-  };
-
   const handleLogout = async () => {
-    if (token) {
-      await fetch('/api/admin/logout', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      }).catch(() => {});
-    }
-    setToken(null);
-    setRole('admin');
+    await signOut(auth).catch(() => {});
+    setRole(null);
     setTab('orders');
     setOrders([]);
-    knownOrderIdsRef.current = null;
-    fetchAuthStatus();
+    setAdminUsers([]);
+    knownPaidIdsRef.current = null;
   };
 
-  const handleUpdateOrderStatus = async (orderId: string, status: OrderStatus) => {
-    if (!token) return;
-    const note = noteDrafts[orderId];
-    const payload: { status: OrderStatus; adminNote?: string } = { status };
-    if (note !== undefined) payload.adminNote = note;
-    const res = await fetch(`/api/admin/orders/${orderId}`, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      showNotice('error', data.error || 'Ошибка обновления');
-      return;
+  const handleCopyUid = async (uid: string) => {
+    if (await copyToClipboard(uid)) {
+      setCopiedUid(true);
+      window.setTimeout(() => setCopiedUid(false), 1800);
     }
-    setOrders((prev) => prev.map((o) => (o.id === orderId ? (data.order as OrderRecord) : o)));
-    showNotice('success', ORDER_STATUS_META[status].label);
   };
 
-  const handleSaveNote = async (orderId: string) => {
-    if (!token) return;
-    const note = noteDrafts[orderId] ?? '';
-    const res = await fetch(`/api/admin/orders/${orderId}`, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ adminNote: note }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      showNotice('error', data.error || 'Ошибка');
-      return;
+  const handleUpdateOrderStatus = async (order: OrderRecord, status: OrderStatus) => {
+    const note = noteDrafts[order.id];
+    const patch: { status: OrderStatus; adminNote?: string } = { status };
+    if (note !== undefined) patch.adminNote = note;
+    try {
+      await updateAdminOrder(order.clientId, order.id, patch);
+      showNotice('success', ORDER_STATUS_META[status].label);
+    } catch {
+      showNotice('error', 'Ошибка обновления');
     }
-    setOrders((prev) => prev.map((o) => (o.id === orderId ? (data.order as OrderRecord) : o)));
-    showNotice('success', 'Сохранено');
   };
 
-  const handleDeleteOrder = async (orderId: string) => {
-    if (!token) return;
-    const res = await fetch(`/api/admin/orders/${orderId}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (!res.ok) {
+  const handleSaveNote = async (order: OrderRecord) => {
+    const note = noteDrafts[order.id] ?? '';
+    try {
+      await updateAdminOrder(order.clientId, order.id, { adminNote: note });
+      showNotice('success', 'Сохранено');
+    } catch {
+      showNotice('error', 'Ошибка сохранения заметки');
+    }
+  };
+
+  const handleDeleteOrder = async (order: OrderRecord) => {
+    try {
+      await deleteAdminOrder(order.clientId, order.id);
+      showNotice('success', 'Удалено');
+    } catch {
       showNotice('error', 'Ошибка удаления');
-      return;
     }
-    setOrders((prev) => prev.filter((o) => o.id !== orderId));
-    showNotice('success', 'Удалено');
   };
 
   const handleSaveSettings = async () => {
-    if (!token || !settingsDraft) return;
+    if (!role) return;
     setSavingSettings(true);
-    const isSuper = role === 'superadmin';
-    const payload = isSuper
-      ? settingsDraft
-      : {
-          pricePerStarRub: settingsDraft.pricePerStarRub,
-          minCustomStars: settingsDraft.minCustomStars,
-          maxCustomStars: settingsDraft.maxCustomStars,
-          packages: settingsDraft.packages,
-        };
     try {
-      const res = await fetch('/api/admin/settings', {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        showNotice('error', data.error || 'Ошибка сохранения');
-        return;
-      }
-      const saved = data.settings as StoreSettings;
+      const saved = await saveStoreSettings(settingsDraft, role, settingsExist);
       setSettingsDraft(saved);
+      setSettingsExist(true);
       onSettingsUpdated(saved);
-      showNotice('success', 'Сохранено');
+      showNotice('success', 'Сохранено в Firebase');
+    } catch (err) {
+      const msg =
+        err instanceof Error && !err.message.startsWith('{')
+          ? err.message
+          : 'Ошибка сохранения';
+      showNotice('error', msg);
     } finally {
       setSavingSettings(false);
     }
   };
 
-  const handleTestTelegram = async () => {
-    if (!token) return;
-    setTestingTelegram(true);
+  const handleAddAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (role !== 'superadmin') return;
+    setSavingAdmin(true);
     try {
-      const res = await fetch('/api/admin/test-telegram', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        showNotice('error', data.error || 'Не отправлено');
-        return;
-      }
-      showNotice('success', 'Тест отправлен');
+      await upsertAdminUser(newAdminUid, newAdminEmail, newAdminRole);
+      setNewAdminUid('');
+      setNewAdminEmail('');
+      const list = await listAdminUsers();
+      setAdminUsers(list);
+      showNotice('success', 'Админ добавлен');
+    } catch (err) {
+      const msg =
+        err instanceof Error && !err.message.startsWith('{')
+          ? err.message
+          : 'Не удалось добавить';
+      showNotice('error', msg);
     } finally {
-      setTestingTelegram(false);
+      setSavingAdmin(false);
+    }
+  };
+
+  const handleRemoveAdmin = async (uid: string) => {
+    if (role !== 'superadmin') return;
+    try {
+      await removeAdminUser(uid);
+      setAdminUsers((prev) => prev.filter((a) => a.uid !== uid));
+      showNotice('success', 'Доступ отозван');
+    } catch {
+      showNotice('error', 'Ошибка удаления');
     }
   };
 
   const updatePackage = (id: string, patch: Partial<StarPackage>) => {
-    setSettingsDraft((prev) =>
-      prev
-        ? { ...prev, packages: prev.packages.map((p) => (p.id === id ? { ...p, ...patch } : p)) }
-        : prev
-    );
+    setSettingsDraft((prev) => ({
+      ...prev,
+      packages: prev.packages.map((p) => (p.id === id ? { ...p, ...patch } : p)),
+    }));
   };
 
   const addPackage = () => {
-    setSettingsDraft((prev) =>
-      prev
-        ? {
-            ...prev,
-            packages: [
-              ...prev.packages,
-              {
-                id: `pkg-${Date.now()}`,
-                stars: 750,
-                customPriceRub: null,
-                label: '',
-                popular: false,
-                active: true,
-              },
-            ],
-          }
-        : prev
-    );
+    setSettingsDraft((prev) => ({
+      ...prev,
+      packages: [
+        ...prev.packages,
+        {
+          id: `pkg-${Date.now()}`,
+          stars: 750,
+          customPriceRub: null,
+          label: '',
+          popular: false,
+          active: true,
+        },
+      ],
+    }));
   };
 
   const removePackage = (id: string) => {
     setSettingsDraft((prev) =>
-      prev && prev.packages.length > 1
+      prev.packages.length > 1
         ? { ...prev, packages: prev.packages.filter((p) => p.id !== id) }
         : prev
     );
   };
 
-  // --- Secret 4-digit PIN Screen ---
-  if (!token) {
-    const isBootstrap = authStatus && !authStatus.hasPassword && !authStatus.envLocked;
+  // --- Auth loading ---
+  if (!authReady) {
     return (
-      <div className="max-w-xs w-full mx-auto h-full flex flex-col justify-center px-4 py-6 animate-soft-fade-up">
-        <div className="rounded-3xl bg-[#1A2133]/80 backdrop-blur-xl border border-white/10 p-6 space-y-5">
+      <div className="max-w-xs w-full mx-auto h-full flex items-center justify-center px-4 py-6">
+        <div className="text-sm text-slate-400">Проверка доступа…</div>
+      </div>
+    );
+  }
+
+  // --- Telegram-ID Gate (zero Google login inside Telegram) ---
+  if (!user || !role) {
+    const inTelegram = Boolean(initData);
+    return (
+      <div className="max-w-sm w-full mx-auto h-full flex flex-col justify-center px-4 py-6 animate-soft-fade-up">
+        <div className="rounded-3xl bg-[#1A2133]/85 backdrop-blur-xl border border-white/10 p-6 space-y-5">
           <div className="flex items-center justify-between">
-            <div className="w-9 h-9 rounded-full bg-white/[0.07] flex items-center justify-center text-amber-200">
+            <div className="w-10 h-10 rounded-full bg-amber-300/12 border border-amber-300/20 flex items-center justify-center text-amber-200">
               <Lock className="w-4 h-4" />
             </div>
             <button
@@ -371,83 +472,79 @@ export function AdminView({ onBack, onSettingsUpdated }: AdminViewProps) {
             </button>
           </div>
 
-          <div className="text-center space-y-2">
-            <h1 className="font-display text-lg font-bold text-white">
-              {isBootstrap ? 'Задайте 4-значный код' : 'Код доступа'}
-            </h1>
-
-            {/* 4-dot PIN display */}
-            <div className="flex items-center justify-center gap-3.5 py-2">
-              {[0, 1, 2, 3].map((i) => (
-                <span
-                  key={i}
-                  className={`w-3.5 h-3.5 rounded-full transition-all ${
-                    i < code.length
-                      ? 'bg-[#E5B94C] scale-110'
-                      : 'bg-white/15 border border-white/15'
-                  }`}
-                />
-              ))}
-            </div>
-
-            {/* Optional keyboard input for desktop */}
-            <input
-              type="password"
-              inputMode="numeric"
-              maxLength={4}
-              value={code}
-              onChange={(e) => {
-                const digits = e.target.value.replace(/\D/g, '').slice(0, 4);
-                setCode(digits);
-                setAuthError(null);
-                if (digits.length === 4) {
-                  void submitPin(digits);
-                }
-              }}
-              aria-label="Четырёхзначный код"
-              className="sr-only"
-              autoFocus
-            />
+          <div className="space-y-1.5">
+            <h1 className="font-display text-lg font-bold text-white">Панель управления</h1>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              {user && !role
+                ? `У аккаунта ${user.email || user.uid} нет прав администратора.`
+                : inTelegram
+                ? 'Вход автоматически проверяется по вашему Telegram ID — без паролей и Google.'
+                : 'Откройте магазин внутри Telegram — вход выполнится автоматически по вашему Telegram ID.'}
+            </p>
           </div>
 
+          {deniedTgId && (
+            <div className="p-3 rounded-xl bg-black/30 border border-white/10 text-xs text-slate-300">
+              Ваш Telegram ID: <code className="font-mono text-amber-100">{deniedTgId}</code>
+            </div>
+          )}
+
+          {user && !role && (
+            <div className="p-3 rounded-xl bg-black/30 border border-white/10 space-y-2">
+              <div className="text-[11px] text-slate-400">Ваш UID:</div>
+              <div className="flex items-center gap-2">
+                <code className="flex-1 text-[11px] font-mono text-amber-100 truncate">
+                  {user.uid}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyUid(user.uid)}
+                  className="h-7 px-2.5 rounded-full bg-white/10 hover:bg-white/16 text-[11px] text-white inline-flex items-center gap-1 cursor-pointer shrink-0"
+                >
+                  {copiedUid ? <Check className="w-3 h-3 text-emerald-300" /> : <Copy className="w-3 h-3" />}
+                  <span>{copiedUid ? 'Ок' : 'Коп.'}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {authError && (
-            <div className="flex items-center justify-center gap-1.5 text-rose-300 text-xs">
-              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            <div className="flex items-start gap-1.5 text-rose-300 text-xs leading-relaxed">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
               <span>{authError}</span>
             </div>
           )}
 
-          {/* Tactile numeric keypad */}
-          <div className="grid grid-cols-3 gap-2.5">
-            {KEYPAD.map((digit) => (
-              <button
-                key={digit}
-                type="button"
-                disabled={authLoading}
-                onClick={() => handleKeypadDigit(digit)}
-                className="h-12 rounded-full bg-white/[0.06] hover:bg-white/[0.12] active:scale-95 text-white font-mono text-lg font-semibold transition-all cursor-pointer"
-              >
-                {digit}
-              </button>
-            ))}
-            <div />
+          {user && !role ? (
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="w-full h-11 rounded-full bg-white/10 hover:bg-white/15 border border-white/10 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <LogOut className="w-4 h-4" />
+              <span>Выйти</span>
+            </button>
+          ) : inTelegram ? (
             <button
               type="button"
               disabled={authLoading}
-              onClick={() => handleKeypadDigit('0')}
-              className="h-12 rounded-full bg-white/[0.06] hover:bg-white/[0.12] active:scale-95 text-white font-mono text-lg font-semibold transition-all cursor-pointer"
+              onClick={() => void tryTelegramLogin()}
+              className="w-full h-12 rounded-full bg-[#E5B94C] hover:bg-[#ECC766] disabled:opacity-60 text-slate-950 text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
             >
-              0
+              <Shield className="w-4 h-4" />
+              <span>{authLoading ? 'Проверка Telegram ID…' : 'Войти через Telegram'}</span>
             </button>
+          ) : (
             <button
               type="button"
-              onClick={handleKeypadBackspace}
-              aria-label="Стереть"
-              className="h-12 rounded-full bg-white/[0.04] hover:bg-white/[0.1] text-slate-300 flex items-center justify-center transition-colors cursor-pointer"
+              disabled={authLoading}
+              onClick={handleGoogleSignIn}
+              className="w-full h-11 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-white/10 text-slate-200 text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
             >
-              <Delete className="w-5 h-5" />
+              <Shield className="w-3.5 h-3.5" />
+              <span>{authLoading ? 'Вход…' : 'Резервный вход через браузер (Google)'}</span>
             </button>
-          </div>
+          )}
         </div>
       </div>
     );
@@ -471,24 +568,53 @@ export function AdminView({ onBack, onSettingsUpdated }: AdminViewProps) {
   return (
     <div className="max-w-5xl w-full mx-auto px-4 sm:px-6 py-4 sm:py-6 space-y-5 animate-soft-fade-up">
       <div className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 min-w-0">
           <button
             type="button"
             onClick={onBack}
-            className="h-9 px-3 rounded-full bg-white/[0.06] hover:bg-white/[0.11] border border-white/10 text-slate-200 text-sm font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            className="h-9 px-3 rounded-full bg-white/[0.06] hover:bg-white/[0.11] border border-white/10 text-slate-200 text-sm font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0"
           >
             <ArrowLeft className="w-4 h-4" />
             <span className="hidden sm:inline">Витрина</span>
           </button>
-          <h1 className="font-display text-lg sm:text-xl font-bold text-white">
-            {role === 'superadmin' ? 'Главный админ' : 'Админ'}
-          </h1>
+          <div className="min-w-0">
+            <h1 className="font-display text-lg sm:text-xl font-bold text-white truncate">
+              {role === 'superadmin' ? 'Главный админ' : 'Админ'}
+            </h1>
+            <div className="text-[11px] text-slate-400 truncate">{user.email}</div>
+          </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
+          {pushPermission !== 'unsupported' && (
+            <button
+              type="button"
+              onClick={() => void handleTogglePush()}
+              aria-label="Пуш-уведомления"
+              title={
+                pushEnabled && pushPermission === 'granted'
+                  ? 'Пуши включены'
+                  : 'Включить пуши на телефон'
+              }
+              className={`h-9 px-3 rounded-full border text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                pushEnabled && pushPermission === 'granted'
+                  ? 'bg-emerald-500/15 border-emerald-400/30 text-emerald-200'
+                  : 'bg-white/[0.06] hover:bg-white/[0.11] border-white/10 text-slate-200'
+              }`}
+            >
+              {pushEnabled && pushPermission === 'granted' ? (
+                <Bell className="w-3.5 h-3.5" />
+              ) : (
+                <BellOff className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden sm:inline">
+                {pushEnabled && pushPermission === 'granted' ? 'Пуши вкл' : 'Пуши'}
+              </span>
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => fetchAdminData(token, false)}
+            onClick={() => void refreshSettingsAndAdmins(role)}
             disabled={loadingData}
             aria-label="Обновить"
             className="h-9 w-9 rounded-full bg-white/[0.06] hover:bg-white/[0.11] border border-white/10 text-slate-200 inline-flex items-center justify-center cursor-pointer"
@@ -505,6 +631,21 @@ export function AdminView({ onBack, onSettingsUpdated }: AdminViewProps) {
           </button>
         </div>
       </div>
+
+      {!settingsExist && role === 'superadmin' && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 rounded-xl bg-amber-400/12 border border-amber-300/25 text-amber-100 text-sm">
+          <span>Настройки магазина ещё не записаны в базу Firestore.</span>
+          <button
+            type="button"
+            disabled={savingSettings}
+            onClick={handleSaveSettings}
+            className="h-8 px-4 rounded-full bg-[#E5B94C] text-slate-950 text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>{savingSettings ? '…' : 'Сохранить сейчас'}</span>
+          </button>
+        </div>
+      )}
 
       {notice && (
         <div
@@ -546,6 +687,9 @@ export function AdminView({ onBack, onSettingsUpdated }: AdminViewProps) {
             </AdminTabBtn>
             <AdminTabBtn active={tab === 'telegram'} onClick={() => setTab('telegram')}>
               Telegram
+            </AdminTabBtn>
+            <AdminTabBtn active={tab === 'admins'} onClick={() => setTab('admins')}>
+              Доступы
             </AdminTabBtn>
           </>
         )}
@@ -611,16 +755,13 @@ export function AdminView({ onBack, onSettingsUpdated }: AdminViewProps) {
                             {meta.label}
                           </span>
                         </div>
-                        {order.buyerComment && (
-                          <div className="text-xs text-slate-400">{order.buyerComment}</div>
-                        )}
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2">
                         {(order.status === 'pending_payment' || order.status === 'paid_review') && (
                           <button
                             type="button"
-                            onClick={() => handleUpdateOrderStatus(order.id, 'processing')}
+                            onClick={() => void handleUpdateOrderStatus(order, 'processing')}
                             className="h-8 px-3.5 rounded-full bg-sky-400/20 hover:bg-sky-400/30 border border-sky-300/30 text-sky-200 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                           >
                             <Check className="w-3.5 h-3.5" />
@@ -630,7 +771,7 @@ export function AdminView({ onBack, onSettingsUpdated }: AdminViewProps) {
                         {order.status !== 'completed' && order.status !== 'cancelled' && (
                           <button
                             type="button"
-                            onClick={() => handleUpdateOrderStatus(order.id, 'completed')}
+                            onClick={() => void handleUpdateOrderStatus(order, 'completed')}
                             className="h-8 px-3.5 rounded-full bg-emerald-400/20 hover:bg-emerald-400/30 border border-emerald-300/30 text-emerald-200 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                           >
                             <CheckCircle2 className="w-3.5 h-3.5" />
@@ -640,7 +781,7 @@ export function AdminView({ onBack, onSettingsUpdated }: AdminViewProps) {
                         {order.status !== 'cancelled' && order.status !== 'completed' && (
                           <button
                             type="button"
-                            onClick={() => handleUpdateOrderStatus(order.id, 'cancelled')}
+                            onClick={() => void handleUpdateOrderStatus(order, 'cancelled')}
                             className="h-8 px-2.5 rounded-full bg-rose-400/12 hover:bg-rose-400/22 border border-rose-300/25 text-rose-200 text-xs inline-flex items-center gap-1 cursor-pointer"
                           >
                             <XCircle className="w-3.5 h-3.5" />
@@ -648,7 +789,7 @@ export function AdminView({ onBack, onSettingsUpdated }: AdminViewProps) {
                         )}
                         <button
                           type="button"
-                          onClick={() => handleDeleteOrder(order.id)}
+                          onClick={() => void handleDeleteOrder(order)}
                           aria-label="Удалить"
                           className="h-8 w-8 rounded-full bg-white/[0.06] hover:bg-rose-500/20 text-slate-400 hover:text-rose-200 inline-flex items-center justify-center cursor-pointer"
                         >
@@ -669,7 +810,7 @@ export function AdminView({ onBack, onSettingsUpdated }: AdminViewProps) {
                       />
                       <button
                         type="button"
-                        onClick={() => handleSaveNote(order.id)}
+                        onClick={() => void handleSaveNote(order)}
                         className="h-8 px-3.5 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-white/10 text-xs text-slate-200 cursor-pointer whitespace-nowrap"
                       >
                         Ок
@@ -684,7 +825,7 @@ export function AdminView({ onBack, onSettingsUpdated }: AdminViewProps) {
       )}
 
       {/* PRICING */}
-      {tab === 'pricing' && settingsDraft && (
+      {tab === 'pricing' && (
         <div className="rounded-2xl bg-[#1A2133]/75 backdrop-blur-xl border border-white/10 p-5 sm:p-6 space-y-5">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <DarkField label="Цена за 1 ★ (₽)">
@@ -814,8 +955,8 @@ export function AdminView({ onBack, onSettingsUpdated }: AdminViewProps) {
         </div>
       )}
 
-      {/* PAYMENT (superadmin only) */}
-      {role === 'superadmin' && tab === 'payment' && settingsDraft && (
+      {/* PAYMENT (superadmin only — no recipient name) */}
+      {role === 'superadmin' && tab === 'payment' && (
         <div className="rounded-2xl bg-[#1A2133]/75 backdrop-blur-xl border border-white/10 p-5 sm:p-6 space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <DarkField label="Название">
@@ -838,7 +979,7 @@ export function AdminView({ onBack, onSettingsUpdated }: AdminViewProps) {
                 className="dark-input font-mono"
               />
             </DarkField>
-            <DarkField label="Банк">
+            <DarkField label="Банк (для СБП)">
               <input
                 type="text"
                 value={settingsDraft.paymentDetails.bankName}
@@ -851,7 +992,7 @@ export function AdminView({ onBack, onSettingsUpdated }: AdminViewProps) {
                 className="dark-input"
               />
             </DarkField>
-            <DarkField label="Карта">
+            <DarkField label="Карта (Альфа-Банк)">
               <input
                 type="text"
                 value={settingsDraft.paymentDetails.cardNumber}
@@ -880,6 +1021,24 @@ export function AdminView({ onBack, onSettingsUpdated }: AdminViewProps) {
                 className="dark-input font-mono tabular-nums"
               />
             </DarkField>
+            <DarkField label="Таймер оплаты (мин)">
+              <input
+                type="number"
+                min={5}
+                max={180}
+                value={settingsDraft.paymentDetails.orderTtlMinutes}
+                onChange={(e) =>
+                  setSettingsDraft({
+                    ...settingsDraft,
+                    paymentDetails: {
+                      ...settingsDraft.paymentDetails,
+                      orderTtlMinutes: Math.round(Number(e.target.value) || 30),
+                    },
+                  })
+                }
+                className="dark-input font-mono tabular-nums"
+              />
+            </DarkField>
           </div>
 
           <div className="flex justify-end pt-2">
@@ -896,30 +1055,151 @@ export function AdminView({ onBack, onSettingsUpdated }: AdminViewProps) {
         </div>
       )}
 
-      {/* TELEGRAM (superadmin only) */}
+      {/* TELEGRAM / CLOUDFLARE WORKER (superadmin only) */}
       {role === 'superadmin' && tab === 'telegram' && (
         <div className="rounded-2xl bg-[#1A2133]/75 backdrop-blur-xl border border-white/10 p-5 sm:p-6 space-y-4 max-w-2xl">
-          <div className="flex items-center justify-between gap-4">
-            <div className="flex items-center gap-2.5 text-white">
-              <Bell className="w-5 h-5 text-amber-200" />
-              <span className="font-semibold">
-                {telegramConfigured ? 'Бот подключён' : 'Бот не подключён'}
-              </span>
-            </div>
-            <button
-              type="button"
-              disabled={testingTelegram || !telegramConfigured}
-              onClick={handleTestTelegram}
-              className="h-9 px-4 rounded-full bg-[#E5B94C] disabled:bg-white/10 disabled:text-slate-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <Send className="w-3.5 h-3.5" />
-              <span>Тест</span>
-            </button>
+          <div className="flex items-center gap-2.5 text-white">
+            <Bell className="w-5 h-5 text-amber-200" />
+            <span className="font-semibold">
+              {workerUrl ? 'Cloudflare Worker подключён' : 'Cloudflare Worker не задан при сборке'}
+            </span>
           </div>
 
-          <div className="p-3.5 rounded-xl bg-black/30 border border-white/10 font-mono text-xs text-slate-300 space-y-1">
+          <p className="text-xs text-slate-300 leading-relaxed">
+            Токен бота и <span className="font-mono">TELEGRAM_ADMIN_CHAT_ID</span> хранятся только
+            в секретах Cloudflare Worker — в браузере и репозитории их нет. После нажатия
+            «Оплатил» Worker сам проверяет заказ в Firestore и отправляет уведомление в Telegram.
+          </p>
+
+          <div className="p-4 rounded-xl bg-white/[0.04] border border-white/10 space-y-3">
+            <div className="text-sm font-semibold text-white">Пуш-уведомления на телефон</div>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Когда сайт открыт на телефоне (или добавлен на экран «Домой»), верхние уведомления
+              приходят прямо с вибрацией и звуком. Если браузер полностью закрыт — пуш сверху
+              мгновенно доставляет ваш Telegram-бот.
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleTogglePush()}
+                className={`h-9 px-4 rounded-full text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer ${
+                  pushEnabled && pushPermission === 'granted'
+                    ? 'bg-emerald-400/20 border border-emerald-300/30 text-emerald-200'
+                    : 'bg-[#E5B94C] hover:bg-[#ECC766] text-slate-950'
+                }`}
+              >
+                <Bell className="w-3.5 h-3.5" />
+                <span>
+                  {pushEnabled && pushPermission === 'granted'
+                    ? 'Пуши включены'
+                    : 'Включить пуш-уведомления'}
+                </span>
+              </button>
+              {pushPermission === 'granted' && (
+                <button
+                  type="button"
+                  onClick={() => void sendTestBannerNotification()}
+                  className="h-9 px-3.5 rounded-full bg-white/[0.08] hover:bg-white/[0.14] border border-white/10 text-slate-200 text-xs font-medium cursor-pointer"
+                >
+                  Тест пуша
+                </button>
+              )}
+              <PWAInstallButton />
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-black/30 border border-white/10 font-mono text-xs text-slate-300 space-y-1.5 break-all">
+            <div className="text-slate-400">Публичный адрес Worker:</div>
+            <div className="text-amber-100">{workerUrl}</div>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-black/30 border border-white/10 font-mono text-[11px] text-slate-300 space-y-1">
+            <div className="text-slate-400 mb-1">Разрешённые Telegram ID для админки:</div>
+            <div>Босс (главный): {SUPERADMIN_TELEGRAM_ID}</div>
+            <div>Админ: {ADMIN_TELEGRAM_IDS.join(', ')}</div>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-black/30 border border-white/10 font-mono text-[11px] text-slate-300 space-y-1">
+            <div className="text-slate-400 mb-1">Секреты в панели Cloudflare Worker:</div>
             <div>TELEGRAM_BOT_TOKEN=...</div>
             <div>TELEGRAM_ADMIN_CHAT_ID=...</div>
+            <div>WEBHOOK_SECRET=...</div>
+            <div>FIREBASE_SERVICE_ACCOUNT_JSON=...</div>
+            <div>APP_URL=https://triple-blend-t6lcq.web.app</div>
+          </div>
+        </div>
+      )}
+
+      {/* ADMINS RBAC (superadmin only) */}
+      {role === 'superadmin' && tab === 'admins' && (
+        <div className="rounded-2xl bg-[#1A2133]/75 backdrop-blur-xl border border-white/10 p-5 sm:p-6 space-y-5 max-w-2xl">
+          <div className="space-y-1">
+            <h2 className="text-sm font-semibold text-white">Управление доступом</h2>
+            <p className="text-xs text-slate-400">
+              Обычный админ видит заказы и цены, но не может менять реквизиты или список админов.
+            </p>
+          </div>
+
+          <form onSubmit={handleAddAdmin} className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+            <input
+              type="text"
+              required
+              value={newAdminUid}
+              onChange={(e) => setNewAdminUid(e.target.value)}
+              placeholder="Google UID"
+              className="sm:col-span-4 h-10 px-3.5 rounded-xl bg-black/30 border border-white/10 focus:border-amber-300/60 focus:outline-none text-xs font-mono text-white"
+            />
+            <input
+              type="email"
+              required
+              value={newAdminEmail}
+              onChange={(e) => setNewAdminEmail(e.target.value)}
+              placeholder="email@gmail.com"
+              className="sm:col-span-4 h-10 px-3.5 rounded-xl bg-black/30 border border-white/10 focus:border-amber-300/60 focus:outline-none text-xs text-white"
+            />
+            <select
+              value={newAdminRole}
+              onChange={(e) => setNewAdminRole(e.target.value as AdminRole)}
+              className="sm:col-span-2 h-10 px-2.5 rounded-xl bg-[#121826] border border-white/10 text-xs text-slate-100"
+            >
+              <option value="admin">Админ</option>
+              <option value="superadmin">Главный</option>
+            </select>
+            <button
+              type="submit"
+              disabled={savingAdmin}
+              className="sm:col-span-2 h-10 px-3 rounded-xl bg-[#E5B94C] hover:bg-[#ECC766] text-slate-950 text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+              <span>Доб.</span>
+            </button>
+          </form>
+
+          <div className="divide-y divide-white/[0.07] border-t border-white/10">
+            {adminUsers.length === 0 ? (
+              <div className="py-4 text-xs text-slate-400">
+                Дополнительных администраторов пока нет.
+              </div>
+            ) : (
+              adminUsers.map((item) => (
+                <div key={item.uid} className="py-3 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-sm text-white truncate">{item.email}</div>
+                    <div className="text-[11px] font-mono text-slate-400 truncate">
+                      {item.uid} · {item.role === 'superadmin' ? 'Главный админ' : 'Админ'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleRemoveAdmin(item.uid)}
+                    aria-label="Удалить админа"
+                    className="h-8 w-8 rounded-full bg-white/[0.06] hover:bg-rose-500/20 text-slate-400 hover:text-rose-200 inline-flex items-center justify-center cursor-pointer shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))
+            )}
           </div>
         </div>
       )}

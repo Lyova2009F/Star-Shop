@@ -1,0 +1,178 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function isValidCapabilityId(id) {
+      return id is string && id.size() >= 24 && id.size() <= 100 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function incoming() {
+      return request.resource.data;
+    }
+    function existing() {
+      return resource.data;
+    }
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+    function isBootstrappedSuperAdmin() {
+      return isVerifiedEmail() && request.auth.token.email == 'l.zoroglyan@gmail.com';
+    }
+    function isSuperAdmin() {
+      return (isSignedIn() && request.auth.token.role == 'superadmin') ||
+        isBootstrappedSuperAdmin() || (
+          isVerifiedEmail() &&
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'superadmin'
+        );
+    }
+    function isAdmin() {
+      return isSuperAdmin() ||
+        (isSignedIn() && request.auth.token.role == 'admin') || (
+          isVerifiedEmail() &&
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'admin'
+        );
+    }
+
+    // --- Validation Blueprints ---
+    function isValidPaymentDetails(pd) {
+      return pd is map &&
+        pd.keys().hasAll(['bankName', 'cardNumber', 'sbpPhone', 'recipientName', 'transferNoteHint', 'orderTtlMinutes']) &&
+        pd.keys().hasOnly(['bankName', 'cardNumber', 'sbpPhone', 'recipientName', 'transferNoteHint', 'orderTtlMinutes']) &&
+        pd.bankName is string && pd.bankName.size() <= 64 &&
+        pd.cardNumber is string && pd.cardNumber.size() <= 32 &&
+        pd.sbpPhone is string && pd.sbpPhone.size() <= 32 &&
+        pd.recipientName is string && pd.recipientName.size() <= 64 &&
+        pd.transferNoteHint is string && pd.transferNoteHint.size() <= 220 &&
+        pd.orderTtlMinutes is int && pd.orderTtlMinutes >= 5 && pd.orderTtlMinutes <= 180;
+    }
+
+    function isValidStoreSettings(data) {
+      return data.keys().hasAll(['storeName', 'supportUsername', 'pricePerStarRub', 'minCustomStars', 'maxCustomStars', 'packages', 'paymentDetails', 'updatedAt']) &&
+        data.keys().hasOnly(['storeName', 'supportUsername', 'pricePerStarRub', 'minCustomStars', 'maxCustomStars', 'packages', 'paymentDetails', 'updatedAt']) &&
+        data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 48 &&
+        data.supportUsername is string && data.supportUsername.size() >= 6 && data.supportUsername.size() <= 33 &&
+        data.supportUsername.matches('^@[a-zA-Z0-9_]{5,32}$') &&
+        data.pricePerStarRub is number && data.pricePerStarRub >= 0.1 && data.pricePerStarRub <= 500 &&
+        data.minCustomStars is int && data.minCustomStars >= 10 && data.minCustomStars <= 1000000 &&
+        data.maxCustomStars is int && data.maxCustomStars >= data.minCustomStars && data.maxCustomStars <= 1000000 &&
+        data.packages is list && data.packages.size() >= 1 && data.packages.size() <= 20 &&
+        data.packages[0] is map &&
+        isValidPaymentDetails(data.paymentDetails) &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidAdminUser(data) {
+      return data.keys().hasAll(['role', 'email', 'createdAt']) &&
+        data.keys().hasOnly(['role', 'email', 'createdAt']) &&
+        data.role in ['superadmin', 'admin'] &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 120 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidOrderStatus(status) {
+      return status in ['pending_payment', 'paid_review', 'processing', 'completed', 'cancelled'];
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll(['orderCode', 'ownerId', 'stars', 'pricePerStarRub', 'totalRub', 'telegramUsername', 'buyerComment', 'status', 'adminNote', 'createdAt', 'updatedAt', 'paidReportedAt', 'expiresAt']) &&
+        data.keys().hasOnly(['orderCode', 'ownerId', 'stars', 'pricePerStarRub', 'totalRub', 'telegramUsername', 'buyerComment', 'status', 'adminNote', 'createdAt', 'updatedAt', 'paidReportedAt', 'expiresAt']) &&
+        data.orderCode is string && data.orderCode.size() == 9 && data.orderCode.matches('^ST-[0-9]{6}$') &&
+        isValidCapabilityId(data.ownerId) &&
+        data.stars is int && data.stars >= 10 && data.stars <= 1000000 &&
+        data.pricePerStarRub is number && data.pricePerStarRub >= 0.1 && data.pricePerStarRub <= 500 &&
+        data.totalRub is int && data.totalRub >= 1 && data.totalRub <= 100000000 &&
+        data.telegramUsername is string && data.telegramUsername.size() >= 6 && data.telegramUsername.size() <= 33 &&
+        data.telegramUsername.matches('^@[a-zA-Z0-9_]{5,32}$') &&
+        data.buyerComment is string && data.buyerComment.size() <= 240 &&
+        isValidOrderStatus(data.status) &&
+        data.adminNote is string && data.adminNote.size() <= 300 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        (data.paidReportedAt == null || data.paidReportedAt is timestamp) &&
+        data.expiresAt is string && data.expiresAt.size() >= 10 && data.expiresAt.size() <= 40;
+    }
+
+    // --- Public Storefront Settings ---
+    match /settings/{settingId} {
+      allow get: if settingId == 'store';
+      allow list: if false;
+      allow create: if settingId == 'store' && isSuperAdmin() && isValidStoreSettings(incoming());
+      allow update: if settingId == 'store' && isValidStoreSettings(incoming()) && (
+        isSuperAdmin() ||
+        (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['pricePerStarRub', 'minCustomStars', 'maxCustomStars', 'packages', 'updatedAt']))
+      );
+      allow delete: if false;
+    }
+
+    // --- Admin RBAC Collection ---
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && (request.auth.uid == uid || isSuperAdmin());
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(uid) && isSuperAdmin() && isValidAdminUser(incoming()) && incoming().createdAt == request.time;
+      allow update: if isValidId(uid) && isSuperAdmin() && isValidAdminUser(incoming()) && incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['role', 'email']);
+      allow delete: if isValidId(uid) && isSuperAdmin();
+    }
+
+    // --- Buyer capability isolation (buyers parent docs cannot be listed) ---
+    match /buyers/{ownerId} {
+      allow read, write: if false;
+
+      match /orders/{orderId} {
+        allow get: if isValidCapabilityId(ownerId) && isValidId(orderId);
+        allow list: if isAdmin() || (isValidCapabilityId(ownerId) && existing().ownerId == ownerId);
+        allow create: if isValidCapabilityId(ownerId) && isValidId(orderId) && isValidOrder(incoming()) &&
+          incoming().ownerId == ownerId &&
+          incoming().status == 'pending_payment' &&
+          incoming().buyerComment == '' &&
+          incoming().adminNote == '' &&
+          incoming().paidReportedAt == null &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isValidCapabilityId(ownerId) && isValidId(orderId) && isValidOrder(incoming()) &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().orderCode == existing().orderCode &&
+          incoming().updatedAt == request.time && (
+            (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNote', 'updatedAt', 'paidReportedAt'])) ||
+            (
+              existing().status == 'pending_payment' &&
+              incoming().status == 'paid_review' &&
+              incoming().paidReportedAt == request.time &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paidReportedAt', 'updatedAt'])
+            )
+          );
+        allow delete: if isValidCapabilityId(ownerId) && isValidId(orderId) && isAdmin();
+      }
+    }
+
+    // --- Admin collectionGroup read access for real-time order dashboard ---
+    match /{path=**}/orders/{orderId} {
+      allow get, list: if isAdmin();
+    }
+
+    // --- Legacy flat orders collection (admins only) ---
+    match /orders/{orderId} {
+      allow get, list, delete: if isAdmin();
+      allow create, update: if false;
+    }
+
+    // --- Read-only connectivity probe ---
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+  }
+}

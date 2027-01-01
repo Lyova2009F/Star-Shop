@@ -1,0 +1,31 @@
+{
+  "id": "./",
+  "name": "StarWish — Telegram Stars",
+  "short_name": "StarWish",
+  "description": "Быстрая покупка Telegram Stars с мгновенным оформлением.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#111622",
+  "theme_color": "#111622",
+  "icons": [
+    {
+      "src": "./pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

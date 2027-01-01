@@ -3,7 +3,17 @@ build/
 dist/
 coverage/
 data/
+.firebase/
 .DS_Store
 *.log
+firebase-debug*.log
+firestore-debug*.log
 .env*
 !.env.example
+.dev.vars
+cloudflare-worker/.dev.vars
+*firebase-adminsdk*.json
+*service-account*.json
+serviceAccount*.json
+*.pem
+*.key

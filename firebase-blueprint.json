@@ -1,0 +1,190 @@
+{
+  "entities": {
+    "StoreSettings": {
+      "title": "StoreSettings",
+      "description": "Public storefront configuration including pricing packages, bank details, and support contact.",
+      "type": "object",
+      "properties": {
+        "storeName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48,
+          "description": "Display name of the storefront."
+        },
+        "supportUsername": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 33,
+          "pattern": "^@[a-zA-Z0-9_]{5,32}$",
+          "description": "Telegram support handle."
+        },
+        "pricePerStarRub": {
+          "type": "number",
+          "description": "Base price per Telegram Star in RUB."
+        },
+        "minCustomStars": {
+          "type": "integer",
+          "description": "Minimum custom star quantity allowed."
+        },
+        "maxCustomStars": {
+          "type": "integer",
+          "description": "Maximum custom star quantity allowed."
+        },
+        "packages": {
+          "type": "array",
+          "description": "Bounded list of star packages (max 20)."
+        },
+        "paymentDetails": {
+          "type": "object",
+          "description": "Bank transfer details for card and SBP payments."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "storeName",
+        "supportUsername",
+        "pricePerStarRub",
+        "minCustomStars",
+        "maxCustomStars",
+        "packages",
+        "paymentDetails",
+        "updatedAt"
+      ]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized admin role document managed exclusively by superadmin.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["superadmin", "admin"],
+          "description": "Admin role level."
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Admin email address."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin was added."
+        }
+      },
+      "required": ["role", "email", "createdAt"]
+    },
+    "OrderRecord": {
+      "title": "OrderRecord",
+      "description": "Telegram Stars purchase order stored under a buyer capability path.",
+      "type": "object",
+      "properties": {
+        "orderCode": {
+          "type": "string",
+          "minLength": 9,
+          "maxLength": 9,
+          "pattern": "^ST-[0-9]{6}$",
+          "description": "Human-readable order code."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 24,
+          "maxLength": 100,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "High-entropy capability ID isolating each buyer's order history."
+        },
+        "stars": {
+          "type": "integer",
+          "description": "Number of Telegram Stars purchased."
+        },
+        "pricePerStarRub": {
+          "type": "number",
+          "description": "Effective RUB rate per star."
+        },
+        "totalRub": {
+          "type": "integer",
+          "description": "Total order price in RUB."
+        },
+        "telegramUsername": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 33,
+          "pattern": "^@[a-zA-Z0-9_]{5,32}$",
+          "description": "Recipient Telegram username."
+        },
+        "buyerComment": {
+          "type": "string",
+          "maxLength": 240,
+          "description": "Always empty string (comments disabled)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending_payment", "paid_review", "processing", "completed", "cancelled"],
+          "description": "Lifecycle status of the order."
+        },
+        "adminNote": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Internal note added by an admin."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-update timestamp."
+        },
+        "paidReportedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when buyer tapped Оплатил."
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Order payment expiration ISO string."
+        }
+      },
+      "required": [
+        "orderCode",
+        "ownerId",
+        "stars",
+        "pricePerStarRub",
+        "totalRub",
+        "telegramUsername",
+        "buyerComment",
+        "status",
+        "adminNote",
+        "createdAt",
+        "updatedAt",
+        "paidReportedAt",
+        "expiresAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/settings/store": {
+      "schema": { "$ref": "#/entities/StoreSettings" },
+      "description": "Singleton public store configuration document."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Role-based access control documents for admins."
+    },
+    "/buyers/{ownerId}/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/OrderRecord" },
+      "description": "Capability-isolated per-buyer orders subcollection."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/OrderRecord" },
+      "description": "Admin-only legacy orders path (locked against client creates)."
+    }
+  }
+}

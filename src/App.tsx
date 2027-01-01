@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { OrderRecord, PublicStoreConfig, StoreSettings } from '../shared/types.ts';
-import { getBuyerAuthHeaders, getOrCreateClientId, notifyTelegramReady } from './lib/format.ts';
+import type { OrderRecord, StoreSettings } from '../shared/types.ts';
+import { notifyTelegramReady } from './lib/format.ts';
+import { testConnection } from './lib/firebase.ts';
+import {
+  DEFAULT_STORE_SETTINGS,
+  getOrCreateBuyerOwnerId,
+  loadMyOrders,
+  loadPublicSettings,
+} from './lib/firestoreStore.ts';
 import { AdminView } from './components/AdminView.tsx';
 import { BuyFlowView } from './components/BuyFlowView.tsx';
 import { CosmicBackdrop } from './components/CosmicBackdrop.tsx';
@@ -11,36 +18,12 @@ import { SplashScreen } from './components/SplashScreen.tsx';
 import { StarMark } from './components/StarMark.tsx';
 import { SupportView } from './components/SupportView.tsx';
 
-const FALLBACK_SETTINGS: StoreSettings = {
-  storeName: 'StarWish',
-  supportUsername: '@devstar17',
-  pricePerStarRub: 1.75,
-  minCustomStars: 50,
-  maxCustomStars: 25000,
-  packages: [
-    { id: 'pkg-50', stars: 50, customPriceRub: 95, label: 'Старт', active: true },
-    { id: 'pkg-100', stars: 100, customPriceRub: 179, label: 'Базовый', active: true },
-    { id: 'pkg-250', stars: 250, customPriceRub: 435, label: 'Удобный', active: true },
-    { id: 'pkg-500', stars: 500, customPriceRub: 849, label: 'Популярный', popular: true, active: true },
-    { id: 'pkg-1000', stars: 1000, customPriceRub: 1649, label: 'Выгодный', active: true },
-    { id: 'pkg-2500', stars: 2500, customPriceRub: 3990, label: 'Крупный', active: true },
-    { id: 'pkg-5000', stars: 5000, customPriceRub: 7750, label: 'Максимальный', active: true },
-  ],
-  paymentDetails: {
-    bankName: 'Альфа-Банк / Т-Банк (Тинькофф)',
-    cardNumber: '2200 1539 3227 3593',
-    sbpPhone: '+7 917 432-92-82',
-    recipientName: '',
-    transferNoteHint: '',
-    orderTtlMinutes: 30,
-  },
-};
-
 export default function App() {
   const [showSplash, setShowSplash] = useState(true);
   const [view, setView] = useState<AppView>('home');
-  const [clientId] = useState<string>(() => getOrCreateClientId());
-  const [settings, setSettings] = useState<StoreSettings>(FALLBACK_SETTINGS);
+  const [ownerId] = useState<string>(() => getOrCreateBuyerOwnerId());
+  const [settings, setSettings] = useState<StoreSettings>(DEFAULT_STORE_SETTINGS);
+  const [settingsExist, setSettingsExist] = useState<boolean>(false);
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [initialStars, setInitialStars] = useState<number | null>(null);
   const [resumeOrder, setResumeOrder] = useState<OrderRecord | null>(null);
@@ -71,46 +54,31 @@ export default function App() {
     setShowSplash(false);
   }, []);
 
-  const loadConfig = async () => {
-    try {
-      const res = await fetch('/api/config');
-      if (res.ok) {
-        const data = (await res.json()) as PublicStoreConfig;
-        if (data.settings) {
-          setSettings(data.settings);
-        }
-      }
-    } catch {
-      // keep fallback settings
-    }
-  };
-
-  const loadMyOrders = async () => {
-    try {
-      const res = await fetch(`/api/orders/mine?clientId=${encodeURIComponent(clientId)}`, {
-        headers: getBuyerAuthHeaders(),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.orders)) {
-          setOrders(data.orders);
-        }
-      }
-    } catch {
-      // ignore transient boot error
-    }
-  };
-
   useEffect(() => {
     notifyTelegramReady();
-    loadConfig();
-    loadMyOrders();
+    void testConnection();
+
+    void (async () => {
+      const result = await loadPublicSettings();
+      setSettings(result.settings);
+      setSettingsExist(result.exists);
+    })();
+
+    void (async () => {
+      try {
+        const myOrders = await loadMyOrders(ownerId);
+        setOrders(myOrders);
+      } catch {
+        // ignore transient boot error
+      }
+    })();
+
     return () => {
       if (tapResetTimerRef.current) {
         window.clearTimeout(tapResetTimerRef.current);
       }
     };
-  }, [clientId]);
+  }, [ownerId]);
 
   const handleNavigate = (next: AppView) => {
     if (next === 'buy' || next === 'home') {
@@ -140,6 +108,11 @@ export default function App() {
       }
       return [order, ...prev];
     });
+  };
+
+  const handleSettingsUpdated = (next: StoreSettings) => {
+    setSettings(next);
+    setSettingsExist(true);
   };
 
   return (
@@ -176,7 +149,7 @@ export default function App() {
         ) : view === 'buy' ? (
           <BuyFlowView
             settings={settings}
-            clientId={clientId}
+            clientId={ownerId}
             initialStars={initialStars}
             resumeOrder={resumeOrder}
             onClearResume={() => setResumeOrder(null)}
@@ -187,7 +160,7 @@ export default function App() {
           />
         ) : view === 'orders' ? (
           <OrdersView
-            clientId={clientId}
+            clientId={ownerId}
             orders={orders}
             onBack={() => handleNavigate('home')}
             onOrdersLoaded={setOrders}
@@ -207,8 +180,10 @@ export default function App() {
           />
         ) : (
           <AdminView
+            initialSettings={settings}
+            initialSettingsExist={settingsExist}
             onBack={() => handleNavigate('home')}
-            onSettingsUpdated={setSettings}
+            onSettingsUpdated={handleSettingsUpdated}
           />
         )}
       </main>

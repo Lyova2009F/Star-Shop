@@ -23,12 +23,12 @@ import {
   formatCountdown,
   formatNumber,
   formatRub,
-  getBuyerAuthHeaders,
   getTelegramLink,
   isValidTelegramUsername,
   normalizeTelegramInput,
   openTelegramSupport,
 } from '../lib/format.ts';
+import { createOrder, markOrderPaid } from '../lib/firestoreStore.ts';
 
 interface BuyFlowViewProps {
   settings: StoreSettings;
@@ -137,26 +137,16 @@ export function BuyFlowView({
     }
     setSubmitting(true);
     try {
-      const response = await fetch('/api/orders', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getBuyerAuthHeaders() },
-        body: JSON.stringify({
-          stars: effectiveStars,
-          telegramUsername: normalizedUsername,
-          clientId,
-        }),
-      });
-      const data = await response.json();
-      if (!response.ok) {
-        setError(data.error || 'Не удалось создать заказ');
-        return;
-      }
-      const order = data.order as OrderRecord;
+      const order = await createOrder(clientId, settings, effectiveStars, normalizedUsername);
       setCurrentOrder(order);
       onOrderCreatedOrUpdated(order);
       setStep(3);
-    } catch {
-      setError('Ошибка сети');
+    } catch (err) {
+      setError(
+        err instanceof Error && err.message && !err.message.startsWith('{')
+          ? err.message
+          : 'Не удалось создать заказ. Попробуйте ещё раз.'
+      );
     } finally {
       setSubmitting(false);
     }
@@ -167,24 +157,12 @@ export function BuyFlowView({
     setError(null);
     setSubmitting(true);
     try {
-      const response = await fetch(`/api/orders/${currentOrder.id}/mark-paid`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getBuyerAuthHeaders() },
-        body: JSON.stringify({
-          clientId,
-        }),
-      });
-      const data = await response.json();
-      if (!response.ok) {
-        setError(data.error || 'Ошибка подтверждения');
-        return;
-      }
-      const updated = data.order as OrderRecord;
+      const { order: updated } = await markOrderPaid(clientId, currentOrder);
       setCurrentOrder(updated);
       onOrderCreatedOrUpdated(updated);
       setStep(4);
     } catch {
-      setError('Ошибка соединения');
+      setError('Ошибка подтверждения. Попробуйте ещё раз.');
     } finally {
       setSubmitting(false);
     }
